@@ -390,10 +390,10 @@ export function relayEvents(from = 'the agent'): (line: string) => Norm[] {
       case 'prompt_done': {
         const usage: Unchecked<NonNullable<RelayLineOf<'prompt_done'>['usage']>> = isRecord(e.usage) ? e.usage : {}
         const output = typeof usage.outputTokens === 'number' ? usage.outputTokens : 0
-        const why = unfinished(e.stopReason)
+        const cancelled = e.stopReason === 'cancelled' ? true : undefined
         return [
           { k: 'usage', usage: { input: own.context(), cacheRead: 0, cacheWrite: 0, output } },
-          ...(why ? [{ k: 'unfinished', why } as const] : []),
+          { k: 'prompt-done', why: cancelled ? 'its turn was cancelled' : unfinished(e.stopReason), cancelled },
         ]
       }
       case 'session_lost':
@@ -401,9 +401,10 @@ export function relayEvents(from = 'the agent'): (line: string) => Norm[] {
       case 'started':
       case 'cleanup':
       case 'agent_exit':
-      case 'done':
       case 'forgotten':
         return []
+      case 'done':
+        return e.stopReason === 'cancelled' ? [{ k: 'prompt-done', why: 'its turn was cancelled', cancelled: true }] : []
       default:
         return unknownKind(e)
     }

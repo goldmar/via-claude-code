@@ -1,4 +1,4 @@
-import type { EngineInterface, StreamHook, TurnStepChunk, TurnStepResult } from 'claude-code'
+import type { EngineInterface, StreamHook, Timer, TurnStepChunk, TurnStepResult } from 'claude-code'
 import type { Choice } from '../types'
 import { endJob, type Job, type Mark, pump } from './acp/steps'
 import type { Adapter, Mode } from './adapter'
@@ -21,7 +21,50 @@ type StepHook = StreamHook<'turn.step'>
 type Engine = Parameters<StepHook>[0]
 type Step = Parameters<StepHook>[1]
 
+async function boundedStart($: Engine, ready: Promise<boolean>): Promise<boolean> {
+  let timer: Timer | undefined
+  try {
+    return await Promise.race([
+      ready,
+      new Promise<boolean>((resolve) => {
+        timer = $.clock.after(2_000, () => resolve(false))
+      }),
+    ])
+  } finally {
+    timer?.cancel()
+  }
+}
+
+async function waitForStart(w: World, $: Engine, agentId: string, harness: string | undefined): Promise<boolean> {
+  const known = w.records.has(agentId)
+  const candidates = [...w.starting].filter(([, start]) => harness === undefined || start.harness === harness)
+  const identified = candidates.filter(([, start]) => start.agentId === agentId)
+  const pending = identified.length > 0 || known ? identified : candidates.filter(([, start]) => start.agentId === undefined)
+  if (pending.length === 0) return true
+  const ready = new Promise<boolean>((resolve) => {
+    const checked = pending.map(async ([start]) => {
+      const matched = (await start) === agentId
+      if (identified.length === 0 && matched) resolve(true)
+      return matched
+    })
+    void Promise.all(checked).then((matched) => resolve(identified.length === 0 || matched.every(Boolean)))
+  })
+  const saved = await boundedStart($, ready)
+  if (!saved) for (const [, start] of pending) start.skipped.add(agentId)
+  return saved
+}
+
+function startFailure(e: Step, turn: Turn | undefined, failure: string) {
+  if (turn) {
+    turn.failure = failure
+    turn.done = true
+  }
+  return respond(e, textChunks(failure), failure)
+}
+
 export async function adapterOf(w: World, $: Engine, agentId: string): Promise<Adapter | undefined> {
+  const starting = [...w.starting.values()].find((start) => start.agentId === agentId)
+  if (starting) return w.adapters.get(starting.harness)
   if (w.others.has(agentId)) return undefined
   const record = await recordOf(w, $, agentId)
   const known = record ? w.adapters.get(record.harness) : undefined
@@ -30,8 +73,7 @@ export async function adapterOf(w: World, $: Engine, agentId: string): Promise<A
   if (agent === undefined) return undefined
   const [plugin, name = ''] = agent.type.split(':')
   const adapter = plugin === $.plugin.name ? w.adapters.get(name) : undefined
-  if (adapter) w.records.set(agentId, { harness: adapter.name, handback: false, mode: 'plan', rebuilt: true })
-  else w.others.add(agentId)
+  if (!adapter) w.others.add(agentId)
   return adapter
 }
 
@@ -144,13 +186,8 @@ function joining($: Engine, agentId: string, turnId: string): () => Promise<void
 export async function* turnStep(w: World, $: Engine, e: Step, next: Parameters<StepHook>[2]) {
   const agentId = e.agentId
   if (agentId === undefined) return yield* next(e)
-  const adapter = await adapterOf(w, $, agentId)
-  const record = w.records.get(agentId)
-  if (adapter === undefined || record === undefined) return yield* next(e)
-  if (record.nested) {
-    if (!w.nested.has(agentId)) return yield* replay(w, $, e, agentId, adapter, record)
-    return yield* nestedStep(w, $, e, agentId, adapter, record, next.signal)
-  }
+  let adapter = await adapterOf(w, $, agentId)
+  if (!adapter && w.others.has(agentId)) return yield* next(e)
   const turn = w.turns.get(e.turnId)
   if (turn?.failure !== undefined) {
     const chunks: TurnStepChunk[] = [
@@ -158,6 +195,26 @@ export async function* turnStep(w: World, $: Engine, e: Step, next: Parameters<S
       { kind: 'stop', stopReason: null, usage: null },
     ]
     return yield* respond(e, chunks, turn.failure)
+  }
+  const ready = await waitForStart(w, $, agentId, adapter?.name)
+  adapter ??= await adapterOf(w, $, agentId)
+  if (adapter === undefined) return yield* next(e)
+  if (!ready) {
+    w.seeds.delete(agentId)
+    return yield* startFailure(
+      e,
+      turn,
+      `via could not confirm the permission record before starting ${adapter.name}. The prompt was not sent.`,
+    )
+  }
+  let record = w.records.get(agentId)
+  if (record?.harness !== adapter.name) {
+    record = { harness: adapter.name, handback: false, mode: 'plan', rebuilt: true }
+    w.records.set(agentId, record)
+  }
+  if (record.nested) {
+    if (!w.nested.has(agentId)) return yield* replay(w, $, e, agentId, adapter, record)
+    return yield* nestedStep(w, $, e, agentId, adapter, record, next.signal)
   }
   if (turn?.wake) return yield* respond(e, textChunks(record.report ?? ''), record.report ?? '')
   const job = w.jobs.get(agentId)
@@ -167,6 +224,9 @@ export async function* turnStep(w: World, $: Engine, e: Step, next: Parameters<S
   }
   if (turn === undefined) return yield* replay(w, $, e, agentId, adapter, record)
   if (turn.done) return yield* replay(w, $, e, agentId, adapter, record, true)
+  turn.prompt ||= w.seeds.get(agentId) ?? ''
+  w.seeds.delete(agentId)
+  if (!turn.prompt) return yield* replay(w, $, e, agentId, adapter, record)
   const started = yield* begin(w, adapter, $, e, agentId, record, turn)
   if ('answer' in started) return started
   w.jobs.set(agentId, started)
@@ -185,7 +245,10 @@ async function* begin(
   const say = async function* (text: string): AsyncGenerator<TurnStepChunk, TurnStepResult> {
     const handback = await handbackOf($, agentId, record).catch(() => record.handback)
     turn.done = true
-    await updateRecord(w, $, agentId, { report: text, handedBack: handback })
+    await boundedStart(
+      $,
+      updateRecord(w, $, agentId, { report: text, handedBack: handback }).then(() => true),
+    )
     if (handback) return yield* deliver(adapter.name, e, 0, text, null)
     return yield* respond(e, textChunks(text), text)
   }
@@ -222,7 +285,15 @@ async function* begin(
     const refused = `A read-only ${adapter.name} run takes no config lines: an option could loosen what read-only enforces. Start a new agent without \`tools: read\`, outside plan mode, to use them.`
     return yield* say(refused)
   }
-  if (changed) await updateRecord(w, $, agentId, { choice: merged })
+  const storageFailure = `via could not save the agent record before starting ${adapter.name}. The prompt was not sent.`
+  if (
+    changed &&
+    !(await boundedStart(
+      $,
+      updateRecord(w, $, agentId, { choice: merged }).then(() => true),
+    ))
+  )
+    return yield* startFailure(e, turn, storageFailure)
 
   const withModel: Choice = merged.model ? merged : { ...merged, ...(defaultModel ? { model: defaultModel } : {}) }
   const anyway = record.rebuilt
@@ -253,7 +324,17 @@ async function* begin(
   }
   const ready = await relayReady(w, $, adapter, w.latest.has(adapter.name))
   if (typeof ready === 'string') return yield* say(ready)
-  await updateRecord(w, $, agentId, { report: '', handedBack: false })
+  const runningUntil = await leaseUntil(w, $)
+  const saved = updateRecord(w, $, agentId, { report: '', handedBack: false, runningUntil })
+  if (
+    !(await boundedStart(
+      $,
+      saved.then(() => true),
+    ))
+  ) {
+    void updateRecord(w, $, agentId, { runningUntil: undefined })
+    return yield* startFailure(e, turn, storageFailure)
+  }
   const abort = new AbortController()
   const process: NonNullable<Job['process']> = {}
   return {
@@ -296,15 +377,14 @@ type Drive = {
   process: NonNullable<Job['process']>
 }
 
-async function holdUntil(w: World, $: EngineInterface, agentId: string): Promise<void> {
+async function leaseUntil(w: World, $: EngineInterface): Promise<number | undefined> {
   const now = await Promise.resolve()
     .then(() => $.clock.now())
     .catch(() => undefined)
-  if (now !== undefined) await updateRecord(w, $, agentId, { runningUntil: now + (w.timeoutMinutes + 1) * 60_000 })
+  return now === undefined ? undefined : now + (w.timeoutMinutes + 1) * 60_000
 }
 
 async function* drive(w: World, $: EngineInterface, d: Drive): AsyncGenerator<TurnStepChunk | Mark, TurnStepResult> {
-  await holdUntil(w, $, d.agentId)
   try {
     return yield* driveRun(w, $, d)
   } finally {
@@ -343,7 +423,8 @@ async function* driveRun(w: World, $: EngineInterface, d: Drive): AsyncGenerator
     if (signal.aborted) return yield* respond(e, [{ kind: 'stop', stopReason: 'end_turn', usage: null }], '')
     prompt = result.next
     block = result.block
-    await holdUntil(w, $, agentId)
+    const runningUntil = await leaseUntil(w, $)
+    if (runningUntil !== undefined) await updateRecord(w, $, agentId, { runningUntil })
   }
   if (result.aborted) return yield* respond(e, [{ kind: 'stop', stopReason: 'end_turn', usage: null }], '')
   const handback = await handbackOf($, agentId, record).catch(() => record.handback)

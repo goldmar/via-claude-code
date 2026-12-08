@@ -16,7 +16,7 @@ export type Norm =
   | { readonly k: 'usage'; readonly usage: Usage }
   | { readonly k: 'steered' }
   | { readonly k: 'error'; readonly message: string }
-  | { readonly k: 'unfinished'; readonly why: string }
+  | { readonly k: 'prompt-done'; readonly why?: string; readonly cancelled?: true }
   | { readonly k: 'lost' }
   | { readonly k: 'notice'; readonly t: string }
   | { readonly k: 'interrupted' }

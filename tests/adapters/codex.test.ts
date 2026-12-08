@@ -76,14 +76,27 @@ const ASK = {
   ],
 }
 
+function deferred() {
+  let resolve!: () => void
+  const promise = new Promise<void>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
 function arrange(
   on: TestOn,
   spawns: Spawn[],
   out: { stdout?: string; stderr?: string; code?: number } = { stdout: lines(CAPTURED) },
   o: {
     mode?: string
+    missingRecord?: boolean
+    missingAgent?: boolean
+    listAgents?: () => (typeof AGENT)[]
+    writeRecord?: (key: string) => Promise<void>
     mcp?: { exitCode: number; stdout: string }
     writes?: Write[]
+    write?: (text: string) => Promise<void>
     answer?: string | 'reject'
     listed?: string[][]
     asked?: string[]
@@ -112,21 +125,26 @@ function arrange(
   mock.env(on, { HOME: '/home/u', ...o.env })
   on('agent.list', async () => {
     await o.agents
-    return { value: [AGENT] }
+    return { value: o.listAgents?.() ?? (o.missingAgent ? [] : [AGENT]) }
   })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
   on('session.messages', () => ({ value: [] }))
-  const records = agentStore(on, {
-    a1: { harness: 'codex', mode: o.mode ?? 'default', ...(o.description ? { description: o.description } : {}) },
-  })
+  const records = agentStore(
+    on,
+    o.missingRecord
+      ? {}
+      : { a1: { harness: 'codex', mode: o.mode ?? 'default', ...(o.description ? { description: o.description } : {}) } },
+    o.writeRecord,
+  )
   let answered!: () => void
   const answer = new Promise<void>((resolve) => {
     answered = resolve
   })
-  on('fs.write', (_, e) => {
+  on('fs.write', async (_, e) => {
     o.writes?.push({ path: e.path, text: e.text })
     if (e.text.includes('"answer"')) answered()
+    await o.write?.(e.text)
     return { value: undefined }
   })
   on('process.run', (_, e) => {
@@ -340,6 +358,44 @@ test('an interrupt the relay already ran is neither rerun nor named as undeliver
   expect(calls).toEqual([{ result: 'interrupted', isError: true }])
 })
 
+test('a cancelled follow-up is not sent again when the relay acknowledges its interrupt before the write returns', async ($, on) => {
+  const spawns: Spawn[] = []
+  const written = deferred()
+  const releaseWrite = deferred()
+  const releaseAnswer = deferred()
+  const { clock } = arrange(
+    on,
+    spawns,
+    { stdout: lines(stoppedWith('cancelled').slice(10)) },
+    {
+      write: async (text) => {
+        if (text.includes('"interrupt"')) {
+          written.resolve()
+          await releaseWrite.promise
+        }
+      },
+      pause: {
+        first: lines(CAPTURED.slice(0, 8)),
+        until: written.promise,
+        second: { text: lines(CAPTURED.slice(8, 10)), until: releaseAnswer.promise },
+      },
+    },
+  )
+  await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
+  const first = runTurn($)
+  await clock.settle()
+  const interruption = $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'interrupt: take this prompt', tool_use_id: 'i' })
+  await written.promise
+  await clock.settle()
+  releaseWrite.resolve()
+  await interruption
+  releaseAnswer.resolve()
+  const { result } = await first
+  expect(spawns).toHaveLength(1)
+  expect(result.answer).toContain('its turn was cancelled')
+  expect(result.answer).not.toContain('Not delivered')
+})
+
 test('what the session says while it reopens after an interrupt is not part of the answer', async ($, on) => {
   const spawns: Spawn[] = []
   const at = CAPTURED.findIndex((e) => 'relay' in e && e.relay === 'interrupted') + 1
@@ -379,6 +435,209 @@ test("a plan-mode spawn's first step runs read-only, from the mode the spawn car
   })
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'look' })
   await runTurn($)
+  expect(spawns[0]?.env).toMatchObject({ RELAY_AGENT_MODE: 'read-only', RELAY_POLICY: 'deny' })
+})
+
+const START: AgentSpawnInput = {
+  tool_use_id: 'toolu_s',
+  subagentType: 'via:codex',
+  prompt: 'go',
+  description: 'x',
+  provider: { plugin: 'engine', tier: 'core' },
+  parentModel: 'haiku',
+  background: true,
+  fork: false,
+  permissionMode: 'bypassPermissions',
+}
+
+test('a first step arriving during spawn keeps its own permission mode and saves its session', async ($, on) => {
+  const spawns: Spawn[] = []
+  const { clock, records } = arrange(on, spawns, undefined, { missingRecord: true, missingAgent: true })
+  const entered = deferred()
+  const release = deferred()
+  const siblingEntered = deferred()
+  const siblingRelease = deferred()
+  on('agent.spawn', async (_, e) => {
+    const mine = e.tool_use_id === START.tool_use_id
+    if (mine) entered.resolve()
+    else siblingEntered.resolve()
+    await (mine ? release.promise : siblingRelease.promise)
+    return { model: 'codex', agentId: mine ? 'a1' : 'a2' }
+  })
+  const launching = $.agent.spawn(START)
+  const sibling = $.agent.spawn({ ...START, tool_use_id: 'toolu_peer', permissionMode: 'plan' })
+  await Promise.all([entered.promise, siblingEntered.promise])
+  await $.turn.start({ turnId: 't1', agentId: 'a1', text: '' })
+  const first = runTurn($)
+  await clock.settle()
+  release.resolve()
+  await launching
+  await clock.advance(2_000)
+  const { result } = await first
+  siblingRelease.resolve()
+  await sibling
+  expect(result.answer).toContain('REDIRECTED')
+  expect(spawns).toHaveLength(1)
+  expect(spawns[0]?.input).toBe('go')
+  expect(spawns[0]?.env).toMatchObject({ RELAY_AGENT_MODE: 'agent-full-access', RELAY_POLICY: 'allow' })
+  expect(records.record('a1')?.session).toBe(SID)
+})
+
+for (const bounded of [false, true])
+  test(`a resume into plan mode ${bounded ? 'times out before sending' : 'uses its new permissions'} while its spawn is pending`, async ($, on) => {
+    const spawns: Spawn[] = []
+    const { clock, records } = arrange(on, spawns, undefined, { mode: 'bypassPermissions' })
+    records.seed('a1', { session: SID })
+    const entered = deferred()
+    const release = deferred()
+    on('agent.spawn', async () => {
+      entered.resolve()
+      await release.promise
+      return { model: 'codex', agentId: 'a1' }
+    })
+    const launching = $.agent.spawn({ ...START, permissionMode: 'plan', resume: { agentId: 'a1' } })
+    await entered.promise
+    await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
+    const first = runTurn($)
+    await clock.settle()
+    if (bounded) {
+      await clock.advance(2_000)
+      const { result } = await first
+      expect(result.answer).toContain('The prompt was not sent.')
+      expect(spawns).toHaveLength(0)
+      release.resolve()
+      await launching
+      await $.turn.start({ turnId: 't2', agentId: 'a1', text: '' })
+      await runTurn($, { ...STEP, turnId: 't2', messageCount: 2 })
+      expect(spawns).toHaveLength(0)
+    } else {
+      release.resolve()
+      await launching
+      await first
+      expect(spawns).toHaveLength(1)
+      expect(spawns[0]?.env).toMatchObject({ RELAY_SESSION: SID, RELAY_AGENT_MODE: 'read-only', RELAY_POLICY: 'deny' })
+    }
+  })
+
+for (const stage of ['spawn', 'first step', 'setup refusal'])
+  test(`a blocked record write during ${stage} ends the step without sending the prompt`, async ($, on) => {
+    const spawns: Spawn[] = []
+    const entered = deferred()
+    const release = deferred()
+    let writes = 0
+    const { clock } = arrange(on, spawns, undefined, {
+      missingRecord: true,
+      ...(stage === 'setup refusal' ? { mcp: { exitCode: 1, stdout: '' } } : {}),
+      writeRecord: async (key) => {
+        if (key === 'agent:a1' && ++writes === (stage === 'spawn' ? 1 : 2)) {
+          entered.resolve()
+          await release.promise
+        }
+      },
+    })
+    on('agent.spawn', () => ({ model: 'codex', agentId: 'a1' }))
+    const launching = $.agent.spawn(stage === 'setup refusal' ? { ...START, permissionMode: 'plan' } : START)
+    if (stage === 'spawn') await entered.promise
+    else await launching
+    await $.turn.start({ turnId: 't1', agentId: 'a1', text: '' })
+    const first = runTurn($)
+    await entered.promise
+    await clock.settle()
+    await clock.advance(2_000)
+    const { result } = await first
+    release.resolve()
+    await launching
+    expect(result.answer).toContain(stage === 'setup refusal' ? 'cannot run read-only here' : 'The prompt was not sent.')
+    expect(spawns).toHaveLength(0)
+  })
+
+test('a turn aborted before its first step leaves no seed for an empty later turn', async ($, on) => {
+  const spawns: Spawn[] = []
+  arrange(on, spawns, undefined, { missingRecord: true })
+  on('agent.spawn', () => ({ model: 'codex', agentId: 'a1' }))
+  await $.agent.spawn(START)
+  await $.turn.start({ turnId: 't1', agentId: 'a1', text: '' })
+  await $.turn.complete({ turnId: 't1', agentId: 'a1', answer: '', durationMs: 0, isAborted: true, reason: 'aborted' })
+  await $.turn.start({ turnId: 't2', agentId: 'a1', text: '' })
+  await runTurn($, { ...STEP, turnId: 't2', messageCount: 2 })
+  expect(spawns).toHaveLength(0)
+})
+
+test('a matched Via spawn times out safely even before its first roster entry or record', async ($, on) => {
+  const spawns: Spawn[] = []
+  const entered = deferred()
+  const release = deferred()
+  const { clock } = arrange(on, spawns, undefined, { missingRecord: true, missingAgent: true })
+  on('agent.spawn', () => ({ model: 'codex', agentId: 'a1' }))
+  on('session.cwd', async () => {
+    entered.resolve()
+    await release.promise
+    return { value: '/work' }
+  })
+  const launching = $.agent.spawn(START)
+  await entered.promise
+  await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
+  const first = runTurn($)
+  await clock.settle()
+  await clock.advance(2_000)
+  const { result } = await first
+  release.resolve()
+  await launching
+  expect(result.answer).toContain('before starting codex. The prompt was not sent.')
+  expect(spawns).toHaveLength(0)
+})
+
+for (const visible of [true, false])
+  test(`a native turn reaches Claude when the roster ${visible ? 'fills during startup' : 'remains empty'}`, async ($, on) => {
+    const spawns: Spawn[] = []
+    const entered = deferred()
+    const release = deferred()
+    const native = agentInfo({ id: 'n1', description: 'native', type: 'general-purpose' })
+    let showNative = false
+    const { clock } = arrange(on, spawns, undefined, { listAgents: () => (showNative ? [native] : []) })
+    on('agent.spawn', async () => {
+      entered.resolve()
+      await release.promise
+      return { model: 'codex', agentId: 'a1' }
+    })
+    on('turn.step', async function* (_, e) {
+      yield { kind: 'text', index: 0, text: 'native answer' }
+      yield { kind: 'stop', stopReason: 'end_turn', usage: null }
+      return { turnId: e.turnId, index: e.index, answer: 'native answer', usage: null, stopReason: 'end_turn', toolUses: [] }
+    })
+    const launching = $.agent.spawn(START)
+    await entered.promise
+    await $.turn.start({ turnId: 't1', agentId: 'n1', text: 'go' })
+    const first = runTurn($, { ...STEP, agentId: 'n1' })
+    await clock.settle()
+    showNative = visible
+    await clock.advance(2_000)
+    const { result } = await first
+    release.resolve()
+    await launching
+    expect(result.answer).toBe('native answer')
+    expect(spawns).toHaveLength(0)
+  })
+
+test('a cancelled codex prompt keeps its partial text and reports cancellation without resending', async ($, on) => {
+  const spawns: Spawn[] = []
+  const cancelled = [...CAPTURED.slice(0, 9), CAPTURED[7], { relay: 'done', stopReason: 'cancelled' }]
+  arrange(on, spawns, { stdout: lines(cancelled) })
+  await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
+  const { result } = await runTurn($)
+  expect(result.answer).toContain('I’ll wait 33 seconds.')
+  expect(result.answer).toContain('codex did not finish: its turn was cancelled.')
+  expect(result.answer).not.toContain('answered by codex')
+  expect(spawns).toHaveLength(1)
+})
+
+test('a stored record for an unknown harness cannot supply Codex permissions', async ($, on) => {
+  const spawns: Spawn[] = []
+  const { records } = arrange(on, spawns)
+  records.seed('a1', { harness: 'old-harness', mode: 'bypassPermissions' })
+  await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'look' })
+  await runTurn($)
+  expect(spawns).toHaveLength(1)
   expect(spawns[0]?.env).toMatchObject({ RELAY_AGENT_MODE: 'read-only', RELAY_POLICY: 'deny' })
 })
 

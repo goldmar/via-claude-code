@@ -44,6 +44,8 @@ type RunState = {
   answeredBy: string
   readonly notices: string[]
   error: string
+  promptFailure?: string
+  cancelled?: true
   lost: boolean
   steered: number
   readonly compacting: Set<string>
@@ -109,8 +111,9 @@ function take(s: RunState, c: Context, event: Norm): (TurnStepChunk | Mark)[] {
     case 'error':
       s.error = `${c.adapter.name}'s model call failed: ${event.message}`
       return []
-    case 'unfinished':
-      s.error = `${c.adapter.name} did not finish: ${event.why}.`
+    case 'prompt-done':
+      s.cancelled = event.cancelled
+      s.promptFailure = event.why && `${c.adapter.name} did not finish: ${event.why}.`
       return []
     case 'lost':
       s.lost = true
@@ -364,10 +367,11 @@ export async function* run(
         ? `${adapter.name} could not find this agent's earlier session, so this message did not run. Send it again to start a new ${adapter.name} session.`
         : undefined
       if (lost !== undefined) await save('')
-      if (exit.code === 0 && !s.writer.report.trim() && s.compacted && /^\/compact\b/.test(prompt.trim()) && lost === undefined && !s.error)
+      const error = s.error || s.promptFailure
+      if (exit.code === 0 && !s.writer.report.trim() && s.compacted && /^\/compact\b/.test(prompt.trim()) && lost === undefined && !error)
         s.writer.report = 'Compacted the conversation.'
       if (lost !== undefined) failure = lost
-      else if (s.error) failure = s.error
+      else if (error) failure = error
       else if (exit.code !== 0 || !s.writer.report.trim()) {
         const why = stderr.replace(ANSI, '').trim() || '(no stderr)'
         failure =
@@ -413,7 +417,7 @@ export async function* run(
 
   if (stopped === 'abort') return { aborted: true, signed: '', usage: null, block: s.writer.index }
 
-  if (inbox?.interrupt !== undefined && failure && stopped === undefined) {
+  if (inbox?.interrupt !== undefined && failure && stopped === undefined && !s.cancelled) {
     yield s.writer.say('\n▸ interrupted\n')
     return {
       aborted: false,

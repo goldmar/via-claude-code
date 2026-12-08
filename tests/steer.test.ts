@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 
 import { type Asking, type Pending, showQuestions } from '../hooks/steer'
 
-import { agentInfo, arrange, bottom, DATA, ENV, hang, hold, lines, node, run, type Spawn, split, type Write } from './helpers'
+import { agentInfo, agentStore, arrange, bottom, DATA, ENV, hang, hold, lines, node, run, type Spawn, split, type Write } from './helpers'
 
 test('a SendMessage to a live pi agent is steered into its inbox', async ($, on) => {
   const clock = mock.clock(on)
@@ -230,6 +230,7 @@ test('an interrupt: message aborts the running pi step, then runs on the same se
   const spawns: Spawn[] = []
   const writes: Write[] = []
   mock.env(on, ENV)
+  agentStore(on, { a1: { harness: 'pi' } })
   on('agent.list', () => ({ value: [agentInfo({ id: 'a1', description: 'x', type: 'via:pi' })] }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e, next) => next(e))

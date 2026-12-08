@@ -60,19 +60,21 @@ def stage(run, commit):
     text = text.replace(anchor, anchor + """
   const instance = crypto.randomUUID()
   const generation = 'before-reload'
-  on('turn.step', async function* ($, e, next) {
+""")
+    step = "    return yield* turnStep(world, $, e, next)"
+    assert text.count(step) == 1
+    text = text.replace(step, """\
     if (e.agentId) $.ui.log(JSON.stringify({ probe: 'step-enter', instance, agent: e.agentId, at: Date.now() }))
     try {
-      return yield* next(e)
+      return yield* turnStep(world, $, e, next)
     } finally {
       if (e.agentId) $.ui.log(JSON.stringify({ probe: 'step-exit', instance, agent: e.agentId, at: Date.now() }))
     }
-  })
-  on('turn.complete', ($, e, next) => {
-    if (e.agentId) $.ui.log(JSON.stringify({ probe: 'turn-complete', instance, agent: e.agentId, reason: e.reason, at: Date.now() }))
-    return next(e)
-  })
-""")
+""".rstrip())
+    complete = "  on('turn.complete', async (_, e, next) => {"
+    assert text.count(complete) == 1
+    text = text.replace(complete, complete.replace("(_, e, next)", "($, e, next)") + "\n" +
+                        "    if (e.agentId) $.ui.log(JSON.stringify({ probe: 'turn-complete', instance, agent: e.agentId, reason: e.reason, at: Date.now() }))")
     built = "    const built = await next(e)"
     assert text.count(built) == 1
     text = text.replace(built, built + "\n    built.ui.log(JSON.stringify({ probe: 'instance-load', instance, generation, at: Date.now() }))")

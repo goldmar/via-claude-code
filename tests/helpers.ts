@@ -180,6 +180,7 @@ export function testWorld(given: Partial<World> = {}): World {
     turns: new Map(),
     seeds: new Map(),
     starting: new Map(),
+    started: new Map(),
     records: new Map(),
     installs: new Map(),
     others: new Set(),

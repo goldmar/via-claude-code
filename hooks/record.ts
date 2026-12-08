@@ -18,6 +18,7 @@ export type AgentRecord = {
 
 export type Records = {
   records: Map<string, AgentRecord>
+  failedReads?: Set<string>
   writing?: Promise<void>
   unsaved?: true
   cleared?: true
@@ -49,17 +50,28 @@ function unsaved(w: Records, $: Store, error: unknown): void {
 export async function recordOf(w: Records, $: Store, agentId: string): Promise<AgentRecord | undefined> {
   const held = w.records.get(agentId)
   if (held !== undefined) return held
-  const stored = await $.store.get(keyOf(agentId)).catch((error: unknown) => unsaved(w, $, error))
+  const stored = await $.store.get(keyOf(agentId)).then(
+    (value) => {
+      w.failedReads?.delete(agentId)
+      return value
+    },
+    (error: unknown) => {
+      w.failedReads ??= new Set()
+      w.failedReads.add(agentId)
+      unsaved(w, $, error)
+    },
+  )
   if (!isRecord(stored)) return undefined
   const raced = w.records.get(agentId)
-  if (raced !== undefined) return raced
+  if (raced !== undefined && !raced.rebuilt) return raced
   w.records.set(agentId, stored)
   return stored
 }
 
-function persist(w: Records, $: Store, write: () => Promise<void>): Promise<void> {
-  w.writing = (w.writing ?? Promise.resolve()).then(write).catch((error: unknown) => unsaved(w, $, error))
-  return w.writing
+function persist(w: Records, $: Store, write: () => Promise<void>, confirm = false): Promise<void> {
+  const pending = (w.writing ?? Promise.resolve()).then(write)
+  w.writing = pending.catch((error: unknown) => unsaved(w, $, error))
+  return confirm ? pending : w.writing
 }
 
 function stored(record: AgentRecord): AgentRecord {
@@ -83,13 +95,13 @@ export function createRecord(w: Records, $: Store, agentId: string, record: Agen
   })
 }
 
-export function updateRecord(w: Records, $: Store, agentId: string, change: Partial<AgentRecord>): Promise<void> {
+export function updateRecord(w: Records, $: Store, agentId: string, change: Partial<AgentRecord>, confirm = false): Promise<void> {
   const held = w.records.get(agentId)
-  if (held === undefined) return Promise.resolve()
-  Object.assign(held, change)
-  if (held.rebuilt) return Promise.resolve()
+  if (held) Object.assign(held, change)
+  if (held === undefined || held.rebuilt)
+    return confirm ? Promise.reject(new Error('The agent record is unavailable for a confirmed write.')) : Promise.resolve()
   const snapshot = stored(held)
-  return persist(w, $, () => $.store.set(keyOf(agentId), snapshot))
+  return persist(w, $, () => $.store.set(keyOf(agentId), snapshot), confirm)
 }
 
 export async function freshRecord(w: Records, $: Store, agentId: string): Promise<AgentRecord | undefined> {

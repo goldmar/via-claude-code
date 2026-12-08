@@ -114,6 +114,7 @@ export const register: Register = (on, options) => {
     turns: new Map(),
     seeds: new Map(),
     starting: new Map(),
+    started: new Map(),
     records: new Map(),
     installs: new Map(),
     others: new Set(),
@@ -199,6 +200,12 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  on('classic.SubagentStart', ($, e, next) => {
+    const [plugin, harness = ''] = e.agent_type.split(':')
+    if (plugin === $.plugin.name && world.adapters.has(harness)) world.started.set(e.agent_id, harness)
+    return next(e)
+  })
+
   on('agent.spawn', async ($, e, next) => {
     const [plugin, name = ''] = (e.subagentType ?? '').split(':')
     const adapter = plugin === $.plugin.name ? world.adapters.get(name) : undefined
@@ -221,9 +228,12 @@ export const register: Register = (on, options) => {
     const pending = new Promise<string | undefined>((resolve) => {
       published = resolve
     })
-    const start = { harness: adapter.name, agentId: e.resume?.agentId, skipped: new Set<string>() }
+    const resume = typeof e.resume === 'string' ? e.resume : e.resume?.agentId
+    const start = { harness: adapter.name, agentId: resume, skipped: new Set<string>() }
     world.starting.set(pending, start)
     try {
+      const kept = resume ? await recordOf(world, $, resume) : undefined
+      const cwd = kept?.cwd ?? e.cwd ?? (await $.session.cwd().catch(() => undefined))
       const input =
         key !== undefined || choice
           ? { ...e, model: model ?? adapter.name, ...(title ? { description: `${e.description} · ${title}` } : {}) }
@@ -231,24 +241,18 @@ export const register: Register = (on, options) => {
       const started = await next(input)
       if (!started.agentId) return started
       start.agentId = started.agentId
-      if (key !== undefined) {
-        world.nested.set(started.agentId, key)
-        world.background.add(started.agentId)
-        await createRecord(world, $, started.agentId, { ...terms, nested: true, description: e.description })
-        published(started.agentId)
-        return started
-      }
-      if (e.background) world.background.add(started.agentId)
+      if (key !== undefined) world.nested.set(started.agentId, key)
+      if (e.background || key !== undefined) world.background.add(started.agentId)
       else world.background.delete(started.agentId)
-      const cwd = await $.session.cwd().catch(() => undefined)
-      const kept = await recordOf(world, $, started.agentId)
+      const record = { ...terms, description: e.description || kept?.description, cwd }
       const saved =
-        kept !== undefined && !kept.rebuilt
-          ? updateRecord(world, $, started.agentId, { ...terms, description: e.description || kept.description, cwd: kept.cwd ?? cwd })
-          : createRecord(world, $, started.agentId, { ...terms, description: e.description, cwd })
-      await saved
+        kept?.harness === adapter.name && !kept.rebuilt
+          ? updateRecord(world, $, started.agentId, record)
+          : createRecord(world, $, started.agentId, { ...record, ...(key !== undefined ? ({ nested: true } as const) : {}) })
       if (!start.skipped.has(started.agentId)) world.seeds.set(started.agentId, e.prompt)
       published(started.agentId)
+      world.starting.delete(pending)
+      await saved
       return started
     } finally {
       world.starting.delete(pending)
@@ -291,6 +295,7 @@ export const register: Register = (on, options) => {
     world.turns.delete(e.turnId)
     if (e.agentId !== undefined) {
       world.seeds.delete(e.agentId)
+      world.started.delete(e.agentId)
       for (const start of world.starting.values()) {
         if (start.agentId === undefined || start.agentId === e.agentId) start.skipped.add(e.agentId)
       }
@@ -336,7 +341,7 @@ export const register: Register = (on, options) => {
     $.ui.log(`via's step for ${adapter.name} failed (${why})`)
     await endJob(world, agentId)
     const report = `The ${adapter.name}${record.nested ? ' subagent' : ''} failed: via could not render its next step.`
-    if (record.nested && !record.report) await updateRecord(world, $, agentId, { report })
+    if (record.nested && !record.report) void updateRecord(world, $, agentId, { report })
     return yield* respond(e, textChunks(report), report)
   })
 }

@@ -20,6 +20,7 @@ export type World = Steps<Handed> &
     turns: Map<string, Turn>
     seeds: Map<string, string>
     starting: Map<Promise<string | undefined>, StartingAgent>
+    started: Map<string, string>
     others: Set<string>
     inboxes: Map<string, Inbox>
   }

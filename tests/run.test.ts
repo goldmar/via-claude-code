@@ -171,6 +171,8 @@ test('a pi agent whose first turn carries no text runs the spawn prompt', async 
 test('a spawn teaches the harness before agent.list catches up', async ($, on) => {
   const spawns: Spawn[] = []
   mock.env(on, { TMPDIR: '/tmp', HOME: '/home/u' })
+  mock.clock(on)
+  agentStore(on, {})
   on('agent.list', () => ({ value: [] }))
   node(on)
   on('fs.write', () => ({ value: undefined }))

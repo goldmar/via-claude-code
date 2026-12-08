@@ -21,7 +21,7 @@ type StepHook = StreamHook<'turn.step'>
 type Engine = Parameters<StepHook>[0]
 type Step = Parameters<StepHook>[1]
 
-async function boundedStart($: Engine, ready: Promise<boolean>): Promise<boolean> {
+async function bounded($: Engine, ready: Promise<boolean>): Promise<boolean> {
   let timer: Timer | undefined
   try {
     return await Promise.race([
@@ -42,6 +42,11 @@ async function waitForStart(w: World, $: Engine, agentId: string, harness: strin
   const pending = identified.length > 0 || known ? identified : candidates.filter(([, start]) => start.agentId === undefined)
   if (pending.length === 0) return true
   const ready = new Promise<boolean>((resolve) => {
+    if (identified.length === 0 && !w.started.has(agentId)) {
+      void recordOf(w, $, agentId).then((record) => {
+        if (record && !record.rebuilt && (harness === undefined || record.harness === harness)) resolve(true)
+      })
+    }
     const checked = pending.map(async ([start]) => {
       const matched = (await start) === agentId
       if (identified.length === 0 && matched) resolve(true)
@@ -49,12 +54,12 @@ async function waitForStart(w: World, $: Engine, agentId: string, harness: strin
     })
     void Promise.all(checked).then((matched) => resolve(identified.length === 0 || matched.every(Boolean)))
   })
-  const saved = await boundedStart($, ready)
-  if (!saved) for (const [, start] of pending) start.skipped.add(agentId)
-  return saved
+  const matched = await bounded($, ready)
+  if (!matched) for (const [, start] of pending) start.skipped.add(agentId)
+  return matched
 }
 
-function startFailure(e: Step, turn: Turn | undefined, failure: string) {
+function startFailure(e: Pick<Step, 'turnId' | 'index'>, turn: Turn | undefined, failure: string) {
   if (turn) {
     turn.failure = failure
     turn.done = true
@@ -62,11 +67,13 @@ function startFailure(e: Step, turn: Turn | undefined, failure: string) {
   return respond(e, textChunks(failure), failure)
 }
 
-export async function adapterOf(w: World, $: Engine, agentId: string): Promise<Adapter | undefined> {
+export async function adapterOf(w: World, $: Engine, agentId: string, cold = true): Promise<Adapter | undefined> {
   const starting = [...w.starting.values()].find((start) => start.agentId === agentId)
   if (starting) return w.adapters.get(starting.harness)
+  const started = w.started.get(agentId)
+  if (started) return w.adapters.get(started)
   if (w.others.has(agentId)) return undefined
-  const record = await recordOf(w, $, agentId)
+  const record = w.records.get(agentId) ?? (cold ? await recordOf(w, $, agentId) : undefined)
   const known = record ? w.adapters.get(record.harness) : undefined
   if (known) return known
   const agent = (await $.agent.list()).find((a) => a.id === agentId)
@@ -123,7 +130,7 @@ async function* replay(
 ): AsyncGenerator<TurnStepChunk, TurnStepResult> {
   const said = record.report || cutOff(adapter.name)
   if (!record.handedBack && (force || (await handbackOf($, agentId, record).catch(() => record.handback)))) {
-    await updateRecord(w, $, agentId, { handedBack: true })
+    void updateRecord(w, $, agentId, { handedBack: true })
     return yield* deliver(adapter.name, e, 0, said, null)
   }
   return yield* respond(e, textChunks(said), said)
@@ -157,7 +164,7 @@ async function* nestedStep(
   const result = yield* pump(w, job, e, signal, joining($, agentId, job.turnId))
   if (job.final?.answer) {
     const handedBack = job.final.toolUses.some((use) => use.name === HANDBACK_TOOL)
-    await updateRecord(w, $, agentId, { report: job.final.answer, handedBack })
+    void updateRecord(w, $, agentId, { report: job.final.answer, handedBack })
   }
   return result
 }
@@ -174,7 +181,7 @@ async function* followTurn(w: World, $: Engine, e: Step, agentId: string, turn: 
   if (result.stopReason === null && turn !== undefined) {
     turn.failure = result.answer
     turn.done = true
-    await updateRecord(w, $, agentId, { report: result.answer, handedBack: false })
+    void updateRecord(w, $, agentId, { report: result.answer, handedBack: false })
   }
   return result
 }
@@ -186,7 +193,7 @@ function joining($: Engine, agentId: string, turnId: string): () => Promise<void
 export async function* turnStep(w: World, $: Engine, e: Step, next: Parameters<StepHook>[2]) {
   const agentId = e.agentId
   if (agentId === undefined) return yield* next(e)
-  let adapter = await adapterOf(w, $, agentId)
+  let adapter = await adapterOf(w, $, agentId, w.starting.size === 0)
   if (!adapter && w.others.has(agentId)) return yield* next(e)
   const turn = w.turns.get(e.turnId)
   if (turn?.failure !== undefined) {
@@ -204,10 +211,10 @@ export async function* turnStep(w: World, $: Engine, e: Step, next: Parameters<S
     return yield* startFailure(
       e,
       turn,
-      `via could not confirm the permission record before starting ${adapter.name}. The prompt was not sent.`,
+      `via did not receive the agent ID from Claude before starting ${adapter.name}. The prompt was not sent.`,
     )
   }
-  let record = w.records.get(agentId)
+  let record = w.records.get(agentId) ?? (await recordOf(w, $, agentId))
   if (record?.harness !== adapter.name) {
     record = { harness: adapter.name, handback: false, mode: 'plan', rebuilt: true }
     w.records.set(agentId, record)
@@ -245,10 +252,7 @@ async function* begin(
   const say = async function* (text: string): AsyncGenerator<TurnStepChunk, TurnStepResult> {
     const handback = await handbackOf($, agentId, record).catch(() => record.handback)
     turn.done = true
-    await boundedStart(
-      $,
-      updateRecord(w, $, agentId, { report: text, handedBack: handback }).then(() => true),
-    )
+    void updateRecord(w, $, agentId, { report: text, handedBack: handback })
     if (handback) return yield* deliver(adapter.name, e, 0, text, null)
     return yield* respond(e, textChunks(text), text)
   }
@@ -285,16 +289,7 @@ async function* begin(
     const refused = `A read-only ${adapter.name} run takes no config lines: an option could loosen what read-only enforces. Start a new agent without \`tools: read\`, outside plan mode, to use them.`
     return yield* say(refused)
   }
-  const storageFailure = `via could not save the agent record before starting ${adapter.name}. The prompt was not sent.`
-  if (
-    changed &&
-    !(await boundedStart(
-      $,
-      updateRecord(w, $, agentId, { choice: merged }).then(() => true),
-    ))
-  )
-    return yield* startFailure(e, turn, storageFailure)
-
+  if (changed) void updateRecord(w, $, agentId, { choice: merged })
   const withModel: Choice = merged.model ? merged : { ...merged, ...(defaultModel ? { model: defaultModel } : {}) }
   const anyway = record.rebuilt
     ? `via has no record of the permission mode this agent was spawned with, so it runs read-only. Start a new agent to run it with your current mode.`
@@ -324,16 +319,8 @@ async function* begin(
   }
   const ready = await relayReady(w, $, adapter, w.latest.has(adapter.name))
   if (typeof ready === 'string') return yield* say(ready)
-  const runningUntil = await leaseUntil(w, $)
-  const saved = updateRecord(w, $, agentId, { report: '', handedBack: false, runningUntil })
-  if (
-    !(await boundedStart(
-      $,
-      saved.then(() => true),
-    ))
-  ) {
-    void updateRecord(w, $, agentId, { runningUntil: undefined })
-    return yield* startFailure(e, turn, storageFailure)
+  if (!(await saveLease(w, $, agentId, { report: '', handedBack: false }))) {
+    return yield* startFailure(e, turn, leaseFailure(adapter.name))
   }
   const abort = new AbortController()
   const process: NonNullable<Job['process']> = {}
@@ -377,22 +364,49 @@ type Drive = {
   process: NonNullable<Job['process']>
 }
 
-async function leaseUntil(w: World, $: EngineInterface): Promise<number | undefined> {
+async function leaseUntil(w: World, $: EngineInterface): Promise<number> {
   const now = await Promise.resolve()
     .then(() => $.clock.now())
-    .catch(() => undefined)
-  return now === undefined ? undefined : now + (w.timeoutMinutes + 1) * 60_000
+    .catch(() => Date.now())
+  return now + (w.timeoutMinutes + 1) * 60_000
 }
 
-async function* drive(w: World, $: EngineInterface, d: Drive): AsyncGenerator<TurnStepChunk | Mark, TurnStepResult> {
+function leaseFailure(name: string): string {
+  return `via could not save the session lease before resuming ${name}. The prompt was not sent.`
+}
+
+async function saveLease(w: World, $: Engine, agentId: string, extra: Partial<AgentRecord> = {}): Promise<boolean> {
+  const runningUntil = await leaseUntil(w, $)
+  const record = w.records.get(agentId)
+  const adapter = record && w.adapters.get(record.harness)
+  const hasSession = Boolean(record?.session || adapter?.sessionOf?.(agentId))
+  if (hasSession && record?.rebuilt && w.failedReads?.has(agentId)) return false
+  const resuming = hasSession && !record?.rebuilt
+  const saved = updateRecord(w, $, agentId, { ...extra, runningUntil }, resuming)
+  if (
+    !resuming ||
+    (await bounded(
+      $,
+      saved.then(
+        () => true,
+        () => false,
+      ),
+    ))
+  )
+    return true
+  void updateRecord(w, $, agentId, { runningUntil: undefined })
+  return false
+}
+
+async function* drive(w: World, $: Engine, d: Drive): AsyncGenerator<TurnStepChunk | Mark, TurnStepResult> {
   try {
     return yield* driveRun(w, $, d)
   } finally {
-    await updateRecord(w, $, d.agentId, { runningUntil: undefined }).catch(() => undefined)
+    void updateRecord(w, $, d.agentId, { runningUntil: undefined })
   }
 }
 
-async function* driveRun(w: World, $: EngineInterface, d: Drive): AsyncGenerator<TurnStepChunk | Mark, TurnStepResult> {
+async function* driveRun(w: World, $: Engine, d: Drive): AsyncGenerator<TurnStepChunk | Mark, TurnStepResult> {
   const { adapter, e, turn, agentId, record, chosen, mode, installed, guard, signal } = d
   let prompt = d.prompt
   let block = 0
@@ -416,20 +430,19 @@ async function* driveRun(w: World, $: EngineInterface, d: Drive): AsyncGenerator
       block,
       guard,
       save: async (id) => {
-        if (id !== session) await updateRecord(w, $, agentId, { session: id })
+        if (id !== session) void updateRecord(w, $, agentId, { session: id })
       },
     })
     if (result.next === undefined) break
     if (signal.aborted) return yield* respond(e, [{ kind: 'stop', stopReason: 'end_turn', usage: null }], '')
     prompt = result.next
     block = result.block
-    const runningUntil = await leaseUntil(w, $)
-    if (runningUntil !== undefined) await updateRecord(w, $, agentId, { runningUntil })
+    if (!(await saveLease(w, $, agentId))) return yield* startFailure(e, turn, leaseFailure(adapter.name))
   }
   if (result.aborted) return yield* respond(e, [{ kind: 'stop', stopReason: 'end_turn', usage: null }], '')
   const handback = await handbackOf($, agentId, record).catch(() => record.handback)
   turn.done = true
-  await updateRecord(w, $, agentId, { report: result.signed, handedBack: handback })
+  void updateRecord(w, $, agentId, { report: result.signed, handedBack: handback })
   if (handback) return yield* deliver(adapter.name, e, result.block, result.signed, result.usage)
   return yield* respond(e, [{ kind: 'stop', stopReason: 'end_turn', usage: result.usage }], result.signed)
 }

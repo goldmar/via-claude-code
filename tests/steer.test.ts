@@ -205,6 +205,7 @@ test('with no home folder, so no plugin data folder, there is no inbox, never th
 
 test('an inbox that cannot be written means no steering, not a failed run', async ($, on) => {
   const spawns: Spawn[] = []
+  mock.clock(on)
   arrange(on, spawns, split(lines), 0, [], 'reject')
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
   const { result } = await run($)

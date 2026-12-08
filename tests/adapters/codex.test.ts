@@ -127,6 +127,7 @@ function arrange(
     await o.agents
     return { value: o.listAgents?.() ?? (o.missingAgent ? [] : [AGENT]) }
   })
+  on('classic.SubagentStart', () => ({}))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
   on('session.messages', () => ({ value: [] }))
@@ -520,13 +521,14 @@ for (const bounded of [false, true])
   })
 
 for (const stage of ['spawn', 'first step', 'setup refusal'])
-  test(`a blocked record write during ${stage} ends the step without sending the prompt`, async ($, on) => {
+  test(`a blocked record write during ${stage} does not block a fresh turn`, async ($, on) => {
     const spawns: Spawn[] = []
     const entered = deferred()
     const release = deferred()
     let writes = 0
     const { clock } = arrange(on, spawns, undefined, {
       missingRecord: true,
+      missingAgent: true,
       ...(stage === 'setup refusal' ? { mcp: { exitCode: 1, stdout: '' } } : {}),
       writeRecord: async (key) => {
         if (key === 'agent:a1' && ++writes === (stage === 'spawn' ? 1 : 2)) {
@@ -535,19 +537,51 @@ for (const stage of ['spawn', 'first step', 'setup refusal'])
         }
       },
     })
-    on('agent.spawn', () => ({ model: 'codex', agentId: 'a1' }))
+    on('agent.spawn', async (_, e) => {
+      await $.turn.start({ turnId: 't1', agentId: 'a1', text: e.prompt })
+      await $.classic.SubagentStart({ agent_id: 'a1', agent_type: 'via:codex' })
+      return { model: 'codex', agentId: 'a1' }
+    })
     const launching = $.agent.spawn(stage === 'setup refusal' ? { ...START, permissionMode: 'plan' } : START)
     if (stage === 'spawn') await entered.promise
     else await launching
-    await $.turn.start({ turnId: 't1', agentId: 'a1', text: '' })
     const first = runTurn($)
     await entered.promise
     await clock.settle()
-    await clock.advance(2_000)
     const { result } = await first
     release.resolve()
     await launching
-    expect(result.answer).toContain(stage === 'setup refusal' ? 'cannot run read-only here' : 'The prompt was not sent.')
+    expect(result.answer).toContain(stage === 'setup refusal' ? 'cannot run read-only here' : 'REDIRECTED')
+    expect(spawns).toHaveLength(stage === 'setup refusal' ? 0 : 1)
+    if (stage !== 'setup refusal') {
+      expect(spawns[0]?.input).toBe('go')
+      expect(spawns[0]?.env).toMatchObject({ RELAY_AGENT_MODE: 'agent-full-access', RELAY_POLICY: 'allow' })
+    }
+  })
+
+for (const slow of [false, true])
+  test(`an existing ACP session sends no prompt if its active lease write ${slow ? 'blocks' : 'fails'}`, async ($, on) => {
+    const spawns: Spawn[] = []
+    const writing = deferred()
+    const release = deferred()
+    const { clock, records } = arrange(on, spawns, undefined, {
+      writeRecord: async () => {
+        if (!slow) throw new Error('storage unavailable')
+        writing.resolve()
+        await release.promise
+      },
+    })
+    records.seed('a1', { session: SID })
+    await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'continue' })
+    const step = runTurn($)
+    if (slow) {
+      await writing.promise
+      await clock.settle()
+      await clock.advance(2_000)
+    }
+    const { result } = await step
+    release.resolve()
+    expect(result.answer).toContain('The prompt was not sent.')
     expect(spawns).toHaveLength(0)
   })
 
@@ -568,11 +602,11 @@ test('a matched Via spawn times out safely even before its first roster entry or
   const entered = deferred()
   const release = deferred()
   const { clock } = arrange(on, spawns, undefined, { missingRecord: true, missingAgent: true })
-  on('agent.spawn', () => ({ model: 'codex', agentId: 'a1' }))
-  on('session.cwd', async () => {
+  on('agent.spawn', async () => {
+    await $.classic.SubagentStart({ agent_id: 'a1', agent_type: 'via:codex' })
     entered.resolve()
     await release.promise
-    return { value: '/work' }
+    return { model: 'codex', agentId: 'a1' }
   })
   const launching = $.agent.spawn(START)
   await entered.promise
@@ -618,6 +652,27 @@ for (const visible of [true, false])
     expect(result.answer).toBe('native answer')
     expect(spawns).toHaveLength(0)
   })
+
+test('a follow-up uses its saved session while an unrelated native spawn is pending', async ($, on) => {
+  const spawns: Spawn[] = []
+  const entered = deferred()
+  const release = deferred()
+  const { records } = arrange(on, spawns, undefined, { mode: 'bypassPermissions' })
+  records.seed('a1', { session: SID })
+  on('agent.spawn', async () => {
+    entered.resolve()
+    await release.promise
+    return { model: 'codex', agentId: 'a2' }
+  })
+  const launching = $.agent.spawn(START)
+  await entered.promise
+  await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'continue' })
+  await runTurn($)
+  release.resolve()
+  await launching
+  expect(spawns).toHaveLength(1)
+  expect(spawns[0]?.env).toMatchObject({ RELAY_SESSION: SID, RELAY_AGENT_MODE: 'agent-full-access', RELAY_POLICY: 'allow' })
+})
 
 test('a cancelled codex prompt keeps its partial text and reports cancellation without resending', async ($, on) => {
   const spawns: Spawn[] = []

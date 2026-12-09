@@ -180,12 +180,13 @@ export async function* turnStep(w: World, $: Engine, e: Step, next: Parameters<S
   if (agentId === undefined) return yield* next(e)
   let adapter = await adapterOf(w, $, agentId)
   if (!adapter && w.others.has(agentId)) return yield* next(e)
-  const ready = await waitForStart(w, $, agentId, adapter?.name)
-  adapter ??= await adapterOf(w, $, agentId)
+  const waiting = w.starting.size > 0
+  const ready = !waiting || (await waitForStart(w, $, agentId, adapter?.name))
+  if (waiting) adapter ??= await adapterOf(w, $, agentId)
   if (!adapter) return yield* next(e)
   const turn = w.turns.get(e.turnId)
   if (turn?.failure !== undefined) return yield* respond(e, textChunks(turn.failure), turn.failure)
-  if (next.signal.aborted) return yield* respond(e, textChunks(''), '')
+  if (waiting && next.signal.aborted) return yield* respond(e, textChunks(''), '')
   if (!ready) {
     const failure = `via could not confirm the permission record before starting ${adapter.name}. The prompt was not sent.`
     w.seeds.delete(agentId)

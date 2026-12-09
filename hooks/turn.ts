@@ -1,4 +1,4 @@
-import type { EngineInterface, StreamHook, TurnStepChunk, TurnStepResult } from 'claude-code'
+import type { EngineInterface, StreamHook, Timer, TurnStepChunk, TurnStepResult } from 'claude-code'
 import type { Choice } from '../types'
 import { endJob, type Job, type Mark, pump } from './acp/steps'
 import type { Adapter, Mode } from './adapter'
@@ -26,6 +26,8 @@ type Step = Parameters<StepHook>[1]
 // The record comes first: the new process of a session sent to the background resumes the agent as
 // general-purpose, and its step would go to Claude under the harness's model name.
 export async function adapterOf(w: World, $: Engine, agentId: string): Promise<Adapter | undefined> {
+  const starting = [...w.starting.values()].find((start) => start.agentId === agentId)
+  if (starting) return w.adapters.get(starting.harness)
   if (w.others.has(agentId)) return undefined
   const record = await recordOf(w, $, agentId)
   const known = record ? w.adapters.get(record.harness) : undefined
@@ -35,11 +37,36 @@ export async function adapterOf(w: World, $: Engine, agentId: string): Promise<A
   if (agent === undefined) return undefined
   const [plugin, name = ''] = agent.type.split(':')
   const adapter = plugin === $.plugin.name ? w.adapters.get(name) : undefined
-  // The spawn's mode is unknown here, so the strictest: a read-only run, never one with more permission than
-  // the person gave. In memory only, so a store that failed to answer cannot lose the real record.
-  if (adapter) w.records.set(agentId, { harness: adapter.name, handback: false, mode: 'plan', rebuilt: true })
-  else w.others.add(agentId)
+  if (!adapter) w.others.add(agentId)
   return adapter
+}
+
+async function waitForStart(w: World, $: Engine, agentId: string, harness: string | undefined): Promise<boolean> {
+  const candidates = [...w.starting].filter(([, start]) => harness === undefined || start.harness === harness)
+  const identified = candidates.filter(([, start]) => start.agentId === agentId)
+  const pending =
+    identified.length > 0 || w.records.has(agentId) ? identified : candidates.filter(([, start]) => start.agentId === undefined)
+  if (pending.length === 0) return true
+
+  const ready = new Promise<boolean>((resolve) => {
+    const published = pending.map(async ([start]) => {
+      const matched = (await start) === agentId
+      if (identified.length === 0 && matched) resolve(true)
+      return matched
+    })
+    void Promise.all(published).then((matches) => resolve(identified.length === 0 || matches.every(Boolean)))
+  })
+  let timer: Timer | undefined
+  try {
+    const expired = new Promise<boolean>((resolve) => {
+      timer = $.clock.after(2_000, () => resolve(false))
+    })
+    const saved = await Promise.race([ready, expired])
+    if (!saved) for (const [, start] of pending) start.skipped.add(agentId)
+    return saved
+  } finally {
+    timer?.cancel()
+  }
 }
 
 // The spawn's terms, or the engine's handback reminder in the agent's conversation.
@@ -151,23 +178,40 @@ function joining($: Engine, agentId: string, turnId: string): () => Promise<void
 export async function* turnStep(w: World, $: Engine, e: Step, next: Parameters<StepHook>[2]) {
   const agentId = e.agentId
   if (agentId === undefined) return yield* next(e)
-  const adapter = await adapterOf(w, $, agentId)
-  const record = w.records.get(agentId)
-  if (adapter === undefined || record === undefined) return yield* next(e)
+  let adapter = await adapterOf(w, $, agentId)
+  if (!adapter && w.others.has(agentId)) return yield* next(e)
+  const ready = await waitForStart(w, $, agentId, adapter?.name)
+  adapter ??= await adapterOf(w, $, agentId)
+  if (!adapter) return yield* next(e)
+  const turn = w.turns.get(e.turnId)
+  if (turn?.failure !== undefined) return yield* respond(e, textChunks(turn.failure), turn.failure)
+  if (next.signal.aborted) return yield* respond(e, textChunks(''), '')
+  if (!ready) {
+    const failure = `via could not confirm the permission record before starting ${adapter.name}. The prompt was not sent.`
+    w.seeds.delete(agentId)
+    if (turn) turn.failure = failure
+    return yield* respond(e, textChunks(failure), failure)
+  }
+  if (turn && !turn.prompt && !turn.wake) turn.prompt = w.seeds.get(agentId) ?? ''
+  w.seeds.delete(agentId)
+  let record = w.records.get(agentId)
+  if (record?.harness !== adapter.name) {
+    record = { harness: adapter.name, handback: false, mode: 'plan', rebuilt: true }
+    w.records.set(agentId, record)
+  }
   if (record.nested) {
     // One another process spawned has no parent run here: its saved answer or the cut-off, never a new run
     // of the harness on the nested agent's prompt.
     if (!w.nested.has(agentId)) return yield* replay(w, $, e, agentId, adapter, record)
     return yield* nestedStep(w, $, e, agentId, adapter, record, next.signal)
   }
-  const turn = w.turns.get(e.turnId)
   if (turn?.wake) return yield* respond(e, textChunks(record.report ?? ''), record.report ?? '')
   const job = w.jobs.get(agentId)
   if (job !== undefined) {
     if (job.turnId === e.turnId) return yield* pump(w, job, e, next.signal, joining($, agentId, e.turnId))
     endJob(w, agentId)
   }
-  if (turn === undefined) return yield* replay(w, $, e, agentId, adapter, record)
+  if (!turn?.prompt) return yield* replay(w, $, e, agentId, adapter, record)
   if (turn.done) return yield* replay(w, $, e, agentId, adapter, record, true)
   const started = yield* begin(w, adapter, $, e, agentId, record, turn)
   if ('answer' in started) return started

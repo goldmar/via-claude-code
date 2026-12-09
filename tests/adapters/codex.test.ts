@@ -391,6 +391,114 @@ test("a plan-mode spawn's first step runs read-only, from the mode the spawn car
   expect(spawns[0]?.env).toMatchObject({ RELAY_AGENT_MODE: 'read-only', RELAY_POLICY: 'deny' })
 })
 
+const RACING_SPAWN: AgentSpawnInput = {
+  tool_use_id: 'toolu_s',
+  subagentType: 'via:codex',
+  prompt: 'look',
+  description: 'd',
+  provider: { plugin: 'engine', tier: 'core' },
+  parentModel: 'haiku',
+  background: true,
+  fork: false,
+  permissionMode: 'bypassPermissions',
+}
+
+test('a first step during spawn uses the permission mode from its own spawn', async ($, on) => {
+  const spawns: Spawn[] = []
+  const { clock, records } = arrange(on, spawns)
+  records.held.delete('agent:a1')
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const siblingEntered = Promise.withResolvers<void>()
+  const siblingRelease = Promise.withResolvers<void>()
+  on('agent.spawn', async (_, e) => {
+    const own = e.tool_use_id === 'toolu_s'
+    const started = own ? entered : siblingEntered
+    started.resolve()
+    await (own ? release : siblingRelease).promise
+    return { model: 'codex', agentId: own ? 'a1' : 'a2' }
+  })
+  const launch = $.agent.spawn(RACING_SPAWN)
+  const sibling = $.agent.spawn({ ...RACING_SPAWN, tool_use_id: 'toolu_peer', permissionMode: 'plan' })
+  await Promise.all([entered.promise, siblingEntered.promise])
+  await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'look' })
+  const first = runTurn($)
+  await clock.settle()
+  const early = spawns.length
+  release.resolve()
+  await launch
+  await clock.advance(2_000)
+  const { result } = await first
+  siblingRelease.resolve()
+  await sibling
+
+  expect(early).toBe(0)
+  expect(result.answer).toContain('REDIRECTED')
+  expect(spawns).toHaveLength(1)
+  expect(spawns[0]?.env).toMatchObject({ RELAY_AGENT_MODE: 'agent-full-access', RELAY_POLICY: 'allow' })
+  expect(records.record('a1')?.session).toBe(SID)
+})
+
+for (const bounded of [false, true])
+  test(`a racing resume into plan mode ${bounded ? 'times out before sending' : 'keeps its session and uses plan mode'}`, async ($, on) => {
+    const spawns: Spawn[] = []
+    const { clock, records } = arrange(on, spawns, undefined, { mode: 'bypassPermissions' })
+    records.seed('a1', { session: SID })
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    on('agent.spawn', async () => {
+      entered.resolve()
+      await release.promise
+      return { model: 'codex', agentId: 'a1' }
+    })
+    const launch = $.agent.spawn({ ...RACING_SPAWN, permissionMode: 'plan', resume: { agentId: 'a1' } })
+    await entered.promise
+    await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'look' })
+    const first = runTurn($)
+    await clock.settle()
+    const early = spawns.length
+    if (bounded) {
+      await clock.advance(2_000)
+      const { result } = await first
+      release.resolve()
+      await launch
+      expect(result.answer).toContain('The prompt was not sent.')
+      expect(spawns).toHaveLength(0)
+    } else {
+      release.resolve()
+      await launch
+      await clock.advance(2_000)
+      await first
+      expect(spawns).toHaveLength(1)
+      expect(spawns[0]?.env).toMatchObject({ RELAY_SESSION: SID, RELAY_AGENT_MODE: 'read-only', RELAY_POLICY: 'deny' })
+    }
+    expect(early).toBe(0)
+    expect(records.record('a1')).toMatchObject({ mode: 'plan', session: SID })
+  })
+
+test('a turn aborted during spawn leaves no prompt for a later empty turn', async ($, on) => {
+  const spawns: Spawn[] = []
+  const { records } = arrange(on, spawns)
+  records.held.delete('agent:a1')
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  on('agent.spawn', async () => {
+    entered.resolve()
+    await release.promise
+    return { model: 'codex', agentId: 'a1' }
+  })
+  const launch = $.agent.spawn(RACING_SPAWN)
+  await entered.promise
+  await $.turn.start({ turnId: 't1', agentId: 'a1', text: '' })
+  await $.turn.complete({ turnId: 't1', agentId: 'a1', answer: '', durationMs: 0, isAborted: true, reason: 'aborted' })
+  release.resolve()
+  await launch
+  await $.turn.start({ turnId: 't2', agentId: 'a1', text: '' })
+  await runTurn($, { ...STEP, turnId: 't2', messageCount: 2 })
+
+  expect(spawns).toHaveLength(0)
+})
+
 test('the session id is saved, and a follow-up resumes it without replaying its history into the answer', async ($, on) => {
   const spawns: Spawn[] = []
   // On session/load the agent replays its history before the relay's first prompt.

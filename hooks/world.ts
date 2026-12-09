@@ -7,7 +7,7 @@ import type { Asking, Handed, Inbox } from './steer'
 
 // One turn of a via agent. done: its run has answered, so a later step of the turn replays the answer.
 // wake: a nested agent's end that reached a via agent as a new turn, which runs nothing.
-export type Turn = { prompt: string; done?: true; wake?: true }
+export type Turn = { prompt: string; done?: true; wake?: true; failure?: string }
 
 // Facts about an agent are in its record (record.ts); the rest is what runs now, in this process.
 export type World = Steps<Handed> &
@@ -21,6 +21,7 @@ export type World = Steps<Handed> &
     timeoutMinutes: number
     turns: Map<string, Turn>
     seeds: Map<string, string> // a spawn's prompt, until its first turn starts
+    starting: Map<Promise<string | undefined>, { harness: string; agentId?: string; skipped: Set<string> }>
     others: Set<string> // agents that are not via's
     inboxes: Map<string, Inbox>
   }

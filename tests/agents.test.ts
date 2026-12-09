@@ -374,11 +374,16 @@ test(
       return { value: undefined }
     })
     const marks: (number | undefined)[] = []
+    let started!: () => void
+    const firstSpawn = new Promise<void>((resolve) => {
+      started = resolve
+    })
     let spawned = 0
     on('process.spawn', async function* () {
       spawned += 1
       marks.push(store.record('a1')?.runningUntil)
       if (spawned === 1) {
+        started()
         yield {
           stream: 'stdout' as const,
           text: `${JSON.stringify({ type: 'message_start', message: { role: 'assistant', provider: 'openrouter', model: 'kimi' } })}\n`,
@@ -397,7 +402,7 @@ test(
     })
     await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
     const pending = run($)
-    await clock.settle()
+    await firstSpawn
     await clock.advance(100 * MINUTE)
     await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'interrupt: now do C', tool_use_id: 'i' })
     await pending

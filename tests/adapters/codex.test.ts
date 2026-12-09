@@ -106,15 +106,12 @@ function arrange(
     // Stands in for the person at Claude Code's AskUserQuestion dialog: each dialog's questions, and the result.
     dialog?: { shown: Dialog[]; answer: (questions: Dialog) => object | Promise<object> }
     timeout?: string // the person's askUserQuestionTimeout setting
-    agents?: Promise<void> // Claude Code's agent list answers once this settles
+    agents?: () => Promise<(typeof AGENT)[]>
   } = {},
 ) {
   const clock = mock.clock(on)
   mock.env(on, { HOME: '/home/u', ...o.env })
-  on('agent.list', async () => {
-    await o.agents
-    return { value: [AGENT] }
-  })
+  on('agent.list', async () => ({ value: o.agents ? await o.agents() : [AGENT] }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
   on('session.messages', () => ({ value: [] }))
@@ -449,17 +446,18 @@ test('a first step during spawn uses the permission mode from its own spawn', as
 
 test('a spawn record published during the roster lookup supplies the first step permissions', async ($, on) => {
   const spawns: Spawn[] = []
-  const { records } = arrange(on, spawns)
-  records.held.delete('agent:a1')
   const spawnEntered = deferred()
   const spawnRelease = deferred()
   const listEntered = deferred()
   const listRelease = deferred()
-  on('agent.list', async () => {
-    listEntered.resolve()
-    await listRelease.promise
-    return { value: [] }
+  const { records } = arrange(on, spawns, undefined, {
+    agents: async () => {
+      listEntered.resolve()
+      await listRelease.promise
+      return []
+    },
   })
+  records.held.delete('agent:a1')
   on('agent.spawn', async () => {
     spawnEntered.resolve()
     await spawnRelease.promise
@@ -1154,7 +1152,14 @@ test('a hand-off whose run ended while it was being made is never sent, and noth
     on,
     [],
     { stdout: lines([...CAPTURED.slice(0, 3), CODEX_FORM, ...CAPTURED.slice(10)]) },
-    { writes, dialog, agents: listed },
+    {
+      writes,
+      dialog,
+      agents: async () => {
+        await listed
+        return [AGENT]
+      },
+    },
   )
   await spawn($, on)
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })

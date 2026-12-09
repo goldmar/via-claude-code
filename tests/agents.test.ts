@@ -357,7 +357,8 @@ test(
   "a pi agent's mark is held by its own timeoutMinutes, and an interrupt's run holds it again from then",
   { options: { timeoutMinutes: 120 } },
   async ($, on) => {
-    const clock = mock.clock(on)
+    let now = 0
+    on('clock.now', () => ({ value: now }))
     mock.env(on, ENV)
     const store = agentStore(on, { a1: { harness: 'pi' } })
     on('agent.list', () => ({ value: [agentInfo({ id: 'a1', description: 'x', type: 'via:pi' })] }))
@@ -369,16 +370,22 @@ test(
     const asked = new Promise<void>((resolve) => {
       interrupted = resolve
     })
+    const writes: string[] = []
     on('fs.write', (_, e) => {
-      if (e.text.includes('"interrupt"')) interrupted()
+      writes.push(e.text)
       return { value: undefined }
     })
     const marks: (number | undefined)[] = []
+    let started!: () => void
+    const firstSpawn = new Promise<void>((resolve) => {
+      started = resolve
+    })
     let spawned = 0
     on('process.spawn', async function* () {
       spawned += 1
       marks.push(store.record('a1')?.runningUntil)
       if (spawned === 1) {
+        started()
         yield {
           stream: 'stdout' as const,
           text: `${JSON.stringify({ type: 'message_start', message: { role: 'assistant', provider: 'openrouter', model: 'kimi' } })}\n`,
@@ -397,9 +404,12 @@ test(
     })
     await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
     const pending = run($)
-    await clock.settle()
-    await clock.advance(100 * MINUTE)
-    await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'interrupt: now do C', tool_use_id: 'i' })
+    await firstSpawn
+    now = 100 * MINUTE
+    const sent = await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'interrupt: now do C', tool_use_id: 'i' })
+    expect(sent.result).toMatchObject({ success: true })
+    expect(writes).toContain(`${JSON.stringify({ interrupt: 'now do C' })}\n`)
+    interrupted()
     await pending
     // The first run until 121 minutes; the interrupt's, started at 100, until 221.
     expect(marks).toEqual([121 * MINUTE, 221 * MINUTE])

@@ -252,13 +252,16 @@ export const register: Register = (on, options) => {
     const shown = choice && !e.workflow ? [choice.model, choice.thinking].filter(Boolean).join(' · ') : ''
     const title = key === undefined ? shown : channel?.model
     const model = key === undefined ? choice?.model : channel?.model
-    const ready = Promise.withResolvers<string | undefined>()
+    let publish!: (agentId?: string) => void
+    const ready = new Promise<string | undefined>((resolve) => {
+      publish = resolve
+    })
     const start = {
       harness: adapter.name,
       agentId: typeof e.resume === 'string' ? e.resume : e.resume?.agentId,
       skipped: new Set<string>(),
     }
-    world.starting.set(ready.promise, start)
+    world.starting.set(ready, start)
     try {
       const started = await next(
         key !== undefined || choice
@@ -283,11 +286,11 @@ export const register: Register = (on, options) => {
         else await createRecord(world, $, agentId, { ...terms, description: e.description, cwd })
         if (!start.skipped.has(agentId)) world.seeds.set(agentId, e.prompt)
       }
-      ready.resolve(agentId)
+      publish(agentId)
       return started
     } finally {
-      world.starting.delete(ready.promise)
-      ready.resolve(undefined)
+      world.starting.delete(ready)
+      publish()
     }
   })
 

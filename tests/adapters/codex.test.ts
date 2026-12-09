@@ -391,6 +391,14 @@ test("a plan-mode spawn's first step runs read-only, from the mode the spawn car
   expect(spawns[0]?.env).toMatchObject({ RELAY_AGENT_MODE: 'read-only', RELAY_POLICY: 'deny' })
 })
 
+function deferred() {
+  let resolve!: () => void
+  const promise = new Promise<void>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
 const RACING_SPAWN: AgentSpawnInput = {
   tool_use_id: 'toolu_s',
   subagentType: 'via:codex',
@@ -407,10 +415,10 @@ test('a first step during spawn uses the permission mode from its own spawn', as
   const spawns: Spawn[] = []
   const { clock, records } = arrange(on, spawns)
   records.held.delete('agent:a1')
-  const entered = Promise.withResolvers<void>()
-  const release = Promise.withResolvers<void>()
-  const siblingEntered = Promise.withResolvers<void>()
-  const siblingRelease = Promise.withResolvers<void>()
+  const entered = deferred()
+  const release = deferred()
+  const siblingEntered = deferred()
+  const siblingRelease = deferred()
   on('agent.spawn', async (_, e) => {
     const own = e.tool_use_id === 'toolu_s'
     const started = own ? entered : siblingEntered
@@ -444,8 +452,8 @@ for (const bounded of [false, true])
     const spawns: Spawn[] = []
     const { clock, records } = arrange(on, spawns, undefined, { mode: 'bypassPermissions' })
     records.seed('a1', { session: SID })
-    const entered = Promise.withResolvers<void>()
-    const release = Promise.withResolvers<void>()
+    const entered = deferred()
+    const release = deferred()
     on('agent.spawn', async () => {
       entered.resolve()
       await release.promise
@@ -480,8 +488,8 @@ test('a turn aborted during spawn leaves no prompt for a later empty turn', asyn
   const spawns: Spawn[] = []
   const { records } = arrange(on, spawns)
   records.held.delete('agent:a1')
-  const entered = Promise.withResolvers<void>()
-  const release = Promise.withResolvers<void>()
+  const entered = deferred()
+  const release = deferred()
   on('agent.spawn', async () => {
     entered.resolve()
     await release.promise

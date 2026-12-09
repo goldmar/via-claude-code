@@ -447,6 +447,38 @@ test('a first step during spawn uses the permission mode from its own spawn', as
   expect(records.record('a1')?.session).toBe(SID)
 })
 
+test('a spawn record published during the roster lookup supplies the first step permissions', async ($, on) => {
+  const spawns: Spawn[] = []
+  const { records } = arrange(on, spawns)
+  records.held.delete('agent:a1')
+  const spawnEntered = deferred()
+  const spawnRelease = deferred()
+  const listEntered = deferred()
+  const listRelease = deferred()
+  on('agent.list', async () => {
+    listEntered.resolve()
+    await listRelease.promise
+    return { value: [] }
+  })
+  on('agent.spawn', async () => {
+    spawnEntered.resolve()
+    await spawnRelease.promise
+    return { model: 'codex', agentId: 'a1' }
+  })
+  const launch = $.agent.spawn(RACING_SPAWN)
+  await spawnEntered.promise
+  await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'look' })
+  const first = runTurn($)
+  await listEntered.promise
+  spawnRelease.resolve()
+  await launch
+  listRelease.resolve()
+  await first
+
+  expect(spawns).toHaveLength(1)
+  expect(spawns[0]?.env).toMatchObject({ RELAY_AGENT_MODE: 'agent-full-access', RELAY_POLICY: 'allow' })
+})
+
 for (const bounded of [false, true])
   test(`a racing resume into plan mode ${bounded ? 'times out before sending' : 'keeps its session and uses plan mode'}`, async ($, on) => {
     const spawns: Spawn[] = []

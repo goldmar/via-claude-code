@@ -271,6 +271,7 @@ export const register: Register = (on, options) => {
       const agentId = started.agentId
       if (!agentId) return started
       start.agentId = agentId
+      world.others.delete(agentId)
       const terms = { harness: adapter.name, handback: handsBack(e), mode: e.permissionMode ?? 'default' }
       if (key !== undefined) {
         world.nested.set(agentId, key)

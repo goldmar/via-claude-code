@@ -22,17 +22,25 @@ type StepHook = StreamHook<'turn.step'>
 type Engine = Parameters<StepHook>[0]
 type Step = Parameters<StepHook>[1]
 
+function startingAdapter(w: World, agentId: string): Adapter | undefined {
+  const start = [...w.starting.values()].find((entry) => entry.agentId === agentId)
+  return start && w.adapters.get(start.harness)
+}
+
 // Which harness runs an agent, from its record; else from agent.list, for an agent spawned before via loaded.
 // The record comes first: the new process of a session sent to the background resumes the agent as
 // general-purpose, and its step would go to Claude under the harness's model name.
 export async function adapterOf(w: World, $: Engine, agentId: string): Promise<Adapter | undefined> {
-  const starting = [...w.starting.values()].find((start) => start.agentId === agentId)
-  if (starting) return w.adapters.get(starting.harness)
+  const starting = startingAdapter(w, agentId)
+  if (starting) return starting
   if (w.others.has(agentId)) return undefined
   const record = await recordOf(w, $, agentId)
   const known = record ? w.adapters.get(record.harness) : undefined
   if (known) return known
   const agent = (await $.agent.list()).find((a) => a.id === agentId)
+  const published = w.records.get(agentId)
+  const raced = startingAdapter(w, agentId) ?? (published && w.adapters.get(published.harness))
+  if (raced) return raced
   // Not listed yet: decide on a later step rather than caching a guess.
   if (agent === undefined) return undefined
   const [plugin, name = ''] = agent.type.split(':')

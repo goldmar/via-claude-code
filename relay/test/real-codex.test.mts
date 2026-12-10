@@ -1,13 +1,9 @@
-// The real codex-acp and the real `codex app-server` behind the real relay, with the model a local fake
-// (support/fake-model.mts): no tokens, no network. Codex reads its provider from CODEX_HOME/config.toml,
-// pointed at the fake, so the relay runs as via runs it, with no login and no change of its own. Skipped
-// when codex or codex-acp is not installed: CODEX_ACP names codex-acp's dist/index.js, or via's own
-// install of the pinned version is used.
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
+import { SessionUpdate } from '@agentclientprotocol/sdk/experimental/v2/unstable'
 import {
   execCommandResponse,
   type FakeModel,
@@ -17,6 +13,7 @@ import {
   startFakeModel,
   textResponse,
 } from './support/fake-model.mts'
+import { readByClaude } from './support/read-events.mts'
 import {
   alive,
   answer,
@@ -24,9 +21,8 @@ import {
   get,
   installed,
   notifications,
+  outline,
   relayEvent,
-  relayEvents,
-  relayEventsNamed,
   runRelay,
   sandbox,
   send,
@@ -34,6 +30,7 @@ import {
   sleeping,
   spoken,
   startRelay,
+  stopReasons,
   toolCalls,
   updates,
 } from './support/relay-run.mts'
@@ -42,9 +39,16 @@ const lock = JSON.parse(readFileSync(new URL('../codex-acp/package-lock.json', i
   packages: Record<string, { version?: string }>
 }
 const pinned = lock.packages['node_modules/@agentclientprotocol/codex-acp']?.version
-const codexAcp =
-  process.env.CODEX_ACP ?? join(homedir(), `.claude/via/acp/codex-acp-${pinned}/node_modules/@agentclientprotocol/codex-acp/dist/index.js`)
-const skip = !installed('codex') ? 'codex is not on PATH' : !existsSync(codexAcp) ? `codex-acp is not at ${codexAcp}` : false
+const local = join(homedir(), `.claude/plugins/data/via-inline/acp/codex-acp-${pinned}`)
+const codexAcp = process.env.CODEX_ACP ?? join(local, 'node_modules/@agentclientprotocol/codex-acp/dist/index.js')
+const unset = process.env.CODEX_ACP === undefined && !existsSync(join(local, 'installed'))
+const skip = !installed('codex')
+  ? 'codex is not on PATH'
+  : unset
+    ? `set CODEX_ACP, or let a --plugin-dir via run install codex-acp ${pinned} (no finished install at ${local})`
+    : !existsSync(codexAcp)
+      ? `codex-acp is not at ${codexAcp}`
+      : false
 
 let fake: FakeModel
 beforeEach(async () => {
@@ -54,9 +58,6 @@ afterEach(async () => {
   await fake.close()
 })
 
-// A Codex home per test, its provider the fake: the person's ~/.codex is never read, and no login is needed.
-// gpt-5.5 calls exec_command itself; newer models wrap tools in code mode (codex-acp's integration tests).
-// Plugins off: with them Codex reaches chatgpt.com and github.com at startup. features: more of Codex's own.
 const box = (features: string[] = []) => {
   const b = sandbox()
   const codexHome = join(b.root, 'codex-home')
@@ -77,14 +78,13 @@ const box = (features: string[] = []) => {
       '',
     ].join('\n'),
   )
-  return { ...b, env: { HOME: b.home, CODEX_HOME: codexHome, CODEX_PATH: 'codex' } }
+  return { ...b, env: { HOME: b.home, CODEX_HOME: codexHome, CODEX_PATH: 'codex', RELAY_TITLE: 'Relay test', RELAY_ACP: '2' } }
 }
 type Box = ReturnType<typeof box>
 
 const codex = (b: Box, prompt: string, env: Record<string, string> = {}) =>
   runRelay({ agent: ['node', codexAcp], prompt, cwd: b.work, env: { ...b.env, ...env } })
 
-/** What request `n` carried, by role: Codex sends each message's content as a list of parts. */
 const said = (n: number, role: string) =>
   (fake.requests[n]?.input ?? []).filter((i) => i.type === 'message' && i.role === role).map((i) => JSON.stringify(i.content))
 
@@ -102,16 +102,16 @@ test('a scripted answer arrives as the answer, and the run ends done', { skip },
 test('a scripted shell command arrives as a tool call with its output, and Codex hands the output back', { skip }, async () => {
   const b = box()
   fake.enqueue(execCommandResponse('call_shell', { cmd: 'echo shell-ok' }), textResponse('ran it'))
-  // via's bypass mode: full access, every question approved.
   const run = await codex(b, 'Run echo shell-ok.', { RELAY_AGENT_MODE: 'agent-full-access', RELAY_POLICY: 'allow' })
   assert.equal(run.status, 0, run.stderr)
-  const [call, ...rest] = toolCalls(run.events)
+  const [call] = toolCalls(run.events)
   assert.equal(call?.toolCallId, 'call_shell')
   assert.equal(call?.kind, 'execute')
   assert.equal(get(call, 'rawInput', 'command'), 'echo shell-ok')
-  const done = rest.find((u) => u.status === 'completed')
-  assert.equal(get(done, '_meta', 'terminal_output_delta', 'data'), 'shell-ok\n')
-  assert.equal(get(done, '_meta', 'terminal_exit', 'exit_code'), 0)
+  assert.deepEqual(
+    readByClaude(run.events).filter((norm) => norm.k === 'called'),
+    [{ k: 'called', id: 'call_shell', output: 'shell-ok', failed: false }],
+  )
   assert.equal(answer(run.events), 'ran it')
   const output = fake.requests[1]?.input?.find((i) => i.type === 'function_call_output' && i.call_id === 'call_shell')
   assert.match(JSON.stringify(output), /shell-ok/)
@@ -125,12 +125,10 @@ test('a follow-up resumes the session, and Codex sends the model the earlier tur
   assert.equal(first.status, 0, first.stderr)
   const sessionId = sessionOf(first.events)
   fake.enqueue(textResponse('You said PONG.'))
-  // A new relay and a new codex-acp, as via starts for each message.
   const second = await codex(b, 'What did you reply?', { RELAY_SESSION: sessionId })
   assert.equal(second.status, 0, second.stderr)
   assert.equal(sessionOf(second.events), sessionId)
-  // The resumed session replays its history before the new prompt's answer.
-  assert.deepEqual(spoken(second.events), { replayed: 'PONG', answered: 'You said PONG.' })
+  assert.deepEqual(spoken(second.events), { replayed: '', answered: 'You said PONG.' })
   assert.match(said(1, 'user').join(), /Reply with only the word PONG\./)
   assert.match(said(1, 'assistant').join(), /PONG/)
   assert.match(said(1, 'user').join(), /What did you reply\?/)
@@ -148,16 +146,23 @@ test('an interrupt cancels the turn and runs its text next, in the same session'
   await fake.requested(1, run.exited)
   send(b.inbox, { interrupt: 'Stop. Reply with only the word REDIRECTED.' })
   assert.equal(await run.exited, 0, run.stderr)
-  assert.deepEqual(relayEvents(run.events), ['session', 'model', 'steered', 'prompt_done', 'interrupted', 'steered', 'prompt_done', 'done'])
-  assert.deepEqual(
-    relayEventsNamed(run.events, 'prompt_done').map((e) => e.stopReason),
-    ['cancelled', 'end_turn'],
-  )
+  assert.deepEqual(outline(run.events), [
+    'session',
+    'model',
+    'steered',
+    'running',
+    'idle',
+    'interrupted',
+    'steered',
+    'running',
+    'idle',
+    'done',
+  ])
+  assert.deepEqual(stopReasons(run.events), ['cancelled', 'end_turn'])
   assert.equal(answer(run.events), 'REDIRECTED')
   assert.match(JSON.stringify(fake.requests.at(-1)?.input), /Stop\. Reply with only the word REDIRECTED\./)
 })
 
-// Codex asks with request_user_input, outside Plan mode only with its feature on; codex-acp asks the client.
 test("Codex's own question reaches the relay as a form, and the person's choice reaches the model", { skip }, async () => {
   const b = box(['default_mode_request_user_input = true'])
   const question = {
@@ -175,7 +180,6 @@ test("Codex's own question reaches the relay as a form, and the person's choice 
   await run.until((line) => relayEvent([line], 'question') !== undefined)
   const asked = relayEvent(run.events, 'question')
   assert.equal(asked?.mode, 'form')
-  // Codex's choices, as titled options of the question's field.
   const choices = get(asked, 'requestedSchema', 'properties', 'target', 'oneOf')
   assert.ok(Array.isArray(choices))
   assert.deepEqual(
@@ -189,8 +193,6 @@ test("Codex's own question reaches the relay as a form, and the person's choice 
   assert.deepEqual(fake.unexpected, [])
 })
 
-// Codex's own multi-agent tools (`multi_agent`, on by default), called as the model calls them. The child
-// answers its task only once the parent has sent the follow-up, as a child still working when it arrives.
 const SPAWN = 'Reply with only the word KESTREL.'
 const FOLLOWUP = 'Now reply with only the word OSPREY.'
 
@@ -227,33 +229,30 @@ test("a subagent's task and a follow-up sent while it works reach the relay as m
   const run = await codex(b, 'Delegate this.')
   assert.equal(run.status, 0, run.stderr)
   const root = sessionOf(run.events)
-  const child = updates(run.events).find((u) => u.sessionUpdate === 'subagent_update')?.sessionId
+  const child = updates(run.events).find(SessionUpdate.isSubagentUpdate)?.sessionId
   assert.equal(typeof child, 'string')
-  // Each message: the parent's outgoing view, then the child's incoming one, linked to it.
   const views = notifications(run.events).flatMap(({ sessionId, update: u }) =>
     u.sessionUpdate === 'session_message' && u.content
       ? [{ session: sessionId, id: u.messageId, to: u.recipientSessionId, from: u.senderMessageId, text: get(u, 'content', '0', 'text') }]
       : [],
   )
-  const [spawn, , followup] = views
-  assert.deepEqual(
-    views.map(({ id: _, ...view }) => view),
-    [
-      { session: root, to: child, from: undefined, text: SPAWN },
-      { session: child, to: child, from: spawn?.id, text: SPAWN },
-      { session: root, to: child, from: undefined, text: FOLLOWUP },
-      { session: child, to: child, from: followup?.id, text: FOLLOWUP },
-    ],
-  )
+  const inSession = (session: string | undefined) => views.filter((view) => view.session === session).map(({ id: _, ...view }) => view)
+  const [spawn, followup] = views.filter((view) => view.session === root)
+  assert.deepEqual(inSession(root), [
+    { session: root, to: child, from: undefined, text: SPAWN },
+    { session: root, to: child, from: undefined, text: FOLLOWUP },
+  ])
+  assert.deepEqual(inSession(child), [
+    { session: child, to: child, from: spawn?.id, text: SPAWN },
+    { session: child, to: child, from: followup?.id, text: FOLLOWUP },
+  ])
+  assert.equal(views.length, 4)
   assert.equal(answer(run.events.filter((e) => !('sessionId' in e) || e.sessionId === root)), 'DONE')
 })
 
-/** Starts a run whose model asks for a long `sleep`, and resolves once the sleep runs, with its pid. */
 async function sleepingRun(b: Box, seconds: number, env: Record<string, string>) {
   const pidFile = join(b.work, 'sleep.pid')
-  // The interrupt is sent once the command runs, long before Codex's yield (10 s) would hand it back to the model.
   fake.enqueue(execCommandResponse('call_sleep', { cmd: sleeping(seconds, pidFile) }), textResponse('REDIRECTED'))
-  // via's bypass mode: the command runs without a question.
   const run = startRelay({
     agent: ['node', codexAcp],
     prompt: 'Sleep.',
@@ -266,24 +265,23 @@ async function sleepingRun(b: Box, seconds: number, env: Record<string, string>)
   return { run, pid }
 }
 
-// Codex keeps a cancelled turn's commands as background terminals (#58): an interrupt ends the turn, not
-// them. The relay closes the session at the run's end, which stops them; until then they run on.
 test('a shell command an interrupt leaves running ends with the run, leaving no process behind', { skip }, async () => {
   const b = box()
   const { run, pid } = await sleepingRun(b, 41.7, { RELAY_INBOX: b.inbox })
   send(b.inbox, { interrupt: 'Stop. Reply with only the word REDIRECTED.' })
-  assert.equal(await run.exited, 0, run.stderr)
+  await run.until((line) => get(line, 'relay') === 'interrupted')
   assert.equal(alive(pid), false)
-  // The interrupt cut the turn mid-command, and its text was the next prompt.
+  assert.equal(await run.exited, 0, run.stderr)
   assert.deepEqual(
-    relayEventsNamed(run.events, 'prompt_done').map((e) => e.stopReason),
+    stopReasons(run.events).filter((stop) => stop !== undefined),
     ['cancelled', 'end_turn'],
   )
+  assert.equal(relayEvent(run.events, 'done')?.stopReason, 'end_turn')
   assert.match(JSON.stringify(fake.requests.at(-1)?.input), /Stop\. Reply with only the word REDIRECTED\./)
   assert.equal(answer(run.events), 'REDIRECTED')
 })
 
-test('RELAY_DELETE has Codex archive the session, so resuming it afterwards is refused until it is unarchived', { skip }, async () => {
+test('RELAY_DELETE has Codex delete the session, so resuming it afterwards finds it lost', { skip }, async () => {
   const b = box()
   fake.enqueue(textResponse('PONG'))
   const first = await codex(b, 'Reply with only the word PONG.')
@@ -293,6 +291,6 @@ test('RELAY_DELETE has Codex archive the session, so resuming it afterwards is r
   assert.equal(deleted.status, 0, deleted.stderr)
   assert.deepEqual(relayEvent(deleted.events, 'forgotten'), { relay: 'forgotten', sessionId, how: 'deleted' })
   const again = await codex(b, 'What did you reply?', { RELAY_SESSION: sessionId })
-  // codex-acp's delete is Codex's archive: the session is kept, and `codex unarchive` brings it back.
-  assert.ok(relayEvent(again.events, 'error')?.message.includes(`is archived. Run \`codex unarchive ${sessionId}\``), again.stderr)
+  assert.equal(again.status, 1)
+  assert.deepEqual(relayEvent(again.events, 'session_lost'), { relay: 'session_lost', message: `Session not found: ${sessionId}` })
 })

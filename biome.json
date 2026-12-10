@@ -1,0 +1,644 @@
+{
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+  "vcs": {
+    "enabled": true,
+    "clientKind": "git",
+    "useIgnoreFile": true
+  },
+  "files": {
+    "includes": [
+      "hooks/**",
+      "mcp/**",
+      "tests/**",
+      "relay/src/**",
+      "relay/test/**",
+      "relay/checks/**",
+      "checks/**",
+      "types/**",
+      "*.json",
+      "relay/*.json",
+      "**/*.test.*",
+      "!.release-please-manifest.json"
+    ]
+  },
+  "formatter": {
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 140
+  },
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "single",
+      "semicolons": "asNeeded",
+      "trailingCommas": "all",
+      "arrowParentheses": "always"
+    }
+  },
+  "linter": {
+    "enabled": true
+  },
+  "overrides": [
+    {
+      "includes": ["hooks/**", "relay/src/**", "mcp/*.mts"],
+      "linter": {
+        "rules": {
+          "complexity": {
+            "noExcessiveCognitiveComplexity": {
+              "level": "error",
+              "options": {
+                "maxAllowedComplexity": 15
+              }
+            },
+            "noExcessiveLinesPerFunction": {
+              "level": "error",
+              "options": {
+                "maxLines": 50,
+                "skipBlankLines": true
+              }
+            },
+            "useMaxParams": {
+              "level": "error",
+              "options": {
+                "max": 4
+              }
+            }
+          },
+          "style": {
+            "noExcessiveLinesPerFile": {
+              "level": "error",
+              "options": {
+                "maxLines": 300,
+                "skipBlankLines": true
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["hooks/**", "relay/src/**", "mcp/*.mts"],
+      "plugins": ["./checks/short-names.grit"]
+    },
+    {
+      "includes": ["hooks/run/core/step.ts", "hooks/harness/core/wire.ts", "hooks/harness/core/wire-relay.ts", "hooks/harness/adapter.ts"],
+      "plugins": ["./checks/contracts.grit"]
+    },
+    {
+      "includes": ["hooks/*/core/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "fetch": "The core does no I/O: time, the network, the process and the console reach it through its host ports.",
+                  "setTimeout": "The core does no I/O: time, the network, the process and the console reach it through its host ports.",
+                  "setInterval": "The core does no I/O: time, the network, the process and the console reach it through its host ports.",
+                  "setImmediate": "The core does no I/O: time, the network, the process and the console reach it through its host ports.",
+                  "clearTimeout": "The core does no I/O: time, the network, the process and the console reach it through its host ports.",
+                  "clearInterval": "The core does no I/O: time, the network, the process and the console reach it through its host ports.",
+                  "queueMicrotask": "The core does no I/O: time, the network, the process and the console reach it through its host ports.",
+                  "process": "The core does no I/O: time, the network, the process and the console reach it through its host ports.",
+                  "console": "The core does no I/O: time, the network, the process and the console reach it through its host ports.",
+                  "Date": "The core does no I/O: time, the network, the process and the console reach it through its host ports.",
+                  "performance": "The core does no I/O: time, the network, the process and the console reach it through its host ports.",
+                  "crypto": "The core does no I/O: time, the network, the process and the console reach it through its host ports.",
+                  "require": "The core does no I/O: time, the network, the process and the console reach it through its host ports.",
+                  "globalThis": "The core does no I/O: time, the network, the process and the console reach it through its host ports.",
+                  "global": "The core does no I/O: time, the network, the process and the console reach it through its host ports.",
+                  "self": "The core does no I/O: time, the network, the process and the console reach it through its host ports.",
+                  "window": "The core does no I/O: time, the network, the process and the console reach it through its host ports."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["hooks/shared/text.ts", "hooks/run/core/engine.ts", "tests/progress.test.ts"],
+      "linter": {
+        "rules": {
+          "suspicious": {
+            "noControlCharactersInRegex": "off",
+            "noMisleadingCharacterClass": "off"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["mcp/*.mts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "claude-code": "The step server runs outside via's hooks."
+                },
+                "patterns": [
+                  {
+                    "group": ["../**", "./../**", "..", "!../step.mts", "!../step", "../../**", "./**/../**"],
+                    "message": "The step server runs in its own process: it imports none of via's code."
+                  },
+                  {
+                    "group": ["claude-code/*"],
+                    "message": "The step server runs outside via's hooks."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "hooks/run/core/step.ts",
+        "hooks/harness/core/wire.ts",
+        "hooks/harness/core/wire-relay.ts",
+        "types/**",
+        "hooks/shared/json.ts",
+        "hooks/shared/text.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "claude-code": "A contract or shared helper imports nothing."
+                },
+                "patterns": [
+                  {
+                    "group": ["./**", "../**", ".."],
+                    "message": "A contract or shared helper imports nothing: other files import it."
+                  },
+                  {
+                    "group": ["claude-code/*"],
+                    "message": "A contract or shared helper imports nothing."
+                  },
+                  {
+                    "group": ["*", "*/**", "!./**", "!../**", "@*/**", "node:*"],
+                    "message": "A core or contract does no I/O and has no dependencies: it imports no node module or package."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["hooks/harness/core/**", "!hooks/harness/core/wire.ts", "!hooks/harness/core/wire-relay.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "claude-code": "hooks/harness/core is pure: Claude Code's types stay in a context's client files, outside core/."
+                },
+                "patterns": [
+                  {
+                    "group": [
+                      "../**",
+                      "./../**",
+                      "..",
+                      "!../../shared/json",
+                      "!../../shared/json.ts",
+                      "!../../shared/text",
+                      "!../../shared/text.ts",
+                      "./**/../**"
+                    ],
+                    "message": "hooks/harness/core is the harness context's core: it imports its own files, shared/json and shared/text; never a client file."
+                  },
+                  {
+                    "group": ["claude-code/*"],
+                    "message": "hooks/harness/core is pure: Claude Code's types stay in a context's client files, outside core/."
+                  },
+                  {
+                    "group": ["*", "*/**", "!./**", "!../**", "@*/**", "node:*"],
+                    "message": "A core or contract does no I/O and has no dependencies: it imports no node module or package."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["hooks/run/core/**", "!hooks/run/core/step.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "claude-code": "hooks/run/core is pure: Claude Code's types stay in a context's client files, outside core/."
+                },
+                "patterns": [
+                  {
+                    "group": [
+                      "../**",
+                      "./../**",
+                      "..",
+                      "!../../shared/json",
+                      "!../../shared/json.ts",
+                      "!../../shared/text",
+                      "!../../shared/text.ts",
+                      "!../../harness/core/*",
+                      "./**/../**"
+                    ],
+                    "message": "hooks/run/core is the run context's core: it imports its own files, shared/json and shared/text, and the cores of harness; never a client file."
+                  },
+                  {
+                    "group": ["claude-code/*"],
+                    "message": "hooks/run/core is pure: Claude Code's types stay in a context's client files, outside core/."
+                  },
+                  {
+                    "group": ["*", "*/**", "!./**", "!../**", "@*/**", "node:*"],
+                    "message": "A core or contract does no I/O and has no dependencies: it imports no node module or package."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["hooks/questions/core/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "claude-code": "hooks/questions/core is pure: Claude Code's types stay in a context's client files, outside core/."
+                },
+                "patterns": [
+                  {
+                    "group": [
+                      "../**",
+                      "./../**",
+                      "..",
+                      "!../../shared/json",
+                      "!../../shared/json.ts",
+                      "!../../shared/text",
+                      "!../../shared/text.ts",
+                      "!../../harness/core/*",
+                      "./**/../**"
+                    ],
+                    "message": "hooks/questions/core is the questions context's core: it imports its own files, shared/json and shared/text, and the cores of harness; never a client file."
+                  },
+                  {
+                    "group": ["claude-code/*"],
+                    "message": "hooks/questions/core is pure: Claude Code's types stay in a context's client files, outside core/."
+                  },
+                  {
+                    "group": ["*", "*/**", "!./**", "!../**", "@*/**", "node:*"],
+                    "message": "A core or contract does no I/O and has no dependencies: it imports no node module or package."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["hooks/agents/core/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "claude-code": "hooks/agents/core is pure: Claude Code's types stay in a context's client files, outside core/."
+                },
+                "patterns": [
+                  {
+                    "group": [
+                      "../**",
+                      "./../**",
+                      "..",
+                      "!../../shared/json",
+                      "!../../shared/json.ts",
+                      "!../../shared/text",
+                      "!../../shared/text.ts",
+                      "!../../harness/core/*",
+                      "./**/../**"
+                    ],
+                    "message": "hooks/agents/core is the agents context's core: it imports its own files, shared/json and shared/text, and the cores of harness; never a client file."
+                  },
+                  {
+                    "group": ["claude-code/*"],
+                    "message": "hooks/agents/core is pure: Claude Code's types stay in a context's client files, outside core/."
+                  },
+                  {
+                    "group": ["*", "*/**", "!./**", "!../**", "@*/**", "node:*"],
+                    "message": "A core or contract does no I/O and has no dependencies: it imports no node module or package."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["hooks/nested/core/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "claude-code": "hooks/nested/core is pure: Claude Code's types stay in a context's client files, outside core/."
+                },
+                "patterns": [
+                  {
+                    "group": [
+                      "../**",
+                      "./../**",
+                      "..",
+                      "!../../shared/json",
+                      "!../../shared/json.ts",
+                      "!../../shared/text",
+                      "!../../shared/text.ts",
+                      "!../../harness/core/*",
+                      "!../../run/core/*",
+                      "./**/../**"
+                    ],
+                    "message": "hooks/nested/core is the nested context's core: it imports its own files, shared/json and shared/text, and the cores of harness, run; never a client file."
+                  },
+                  {
+                    "group": ["claude-code/*"],
+                    "message": "hooks/nested/core is pure: Claude Code's types stay in a context's client files, outside core/."
+                  },
+                  {
+                    "group": ["*", "*/**", "!./**", "!../**", "@*/**", "node:*"],
+                    "message": "A core or contract does no I/O and has no dependencies: it imports no node module or package."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["hooks/harness/adapter.ts", "hooks/harness/spec.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "./**",
+                      "!./core/*",
+                      "../**",
+                      "./../**",
+                      "..",
+                      "!../../types",
+                      "!../shared/json",
+                      "!../shared/json.ts",
+                      "!../shared/text",
+                      "!../shared/text.ts",
+                      "./**/../**"
+                    ],
+                    "message": "The harness contract (adapter.ts, spec.ts) imports the harness core, shared helpers, types/ and Claude Code's types only."
+                  },
+                  {
+                    "group": ["*", "*/**", "!./**", "!../**", "!claude-code", "@*/**", "node:*"],
+                    "message": "The harness contract and spec.ts do no I/O and have no dependencies: they import no node module or package."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["hooks/harness/adapters/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "claude-code": "An adapter is a harness's spec: Claude Code's types stay in a context's client files, outside core/."
+                },
+                "patterns": [
+                  {
+                    "group": ["./**"],
+                    "message": "An adapter stands alone: it reaches another harness only through hooks/harness/harnesses.ts."
+                  },
+                  {
+                    "group": [
+                      "../**",
+                      "./../**",
+                      "..",
+                      "!../core/*",
+                      "!../adapter",
+                      "!../adapter.ts",
+                      "!../spec",
+                      "!../spec.ts",
+                      "!../../shared/json",
+                      "!../../shared/json.ts",
+                      "!../../shared/text",
+                      "!../../shared/text.ts",
+                      "!../../../types",
+                      "./**/../**"
+                    ],
+                    "message": "An adapter is a harness's spec: it imports the harness core, the harness contract (adapter.ts, spec.ts), shared helpers and types/; never a client file."
+                  },
+                  {
+                    "group": ["claude-code/*"],
+                    "message": "An adapter is a harness's spec: Claude Code's types stay in a context's client files, outside core/."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "hooks/**",
+        "!hooks/*/core/**",
+        "!hooks/harness/adapters/**",
+        "!hooks/harness/adapter.ts",
+        "!hooks/harness/spec.ts",
+        "!hooks/shared/json.ts",
+        "!hooks/shared/text.ts",
+        "!hooks/run/render.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": ["**/relay/**", "**/mcp/**"],
+                    "message": "The relay and the step server are their own processes: a client reaches them through what it spawns and the wire, not imports."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["hooks/run/render.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "./**",
+                      "!./core/*",
+                      "../**",
+                      "./../**",
+                      "..",
+                      "!../shared/json",
+                      "!../shared/json.ts",
+                      "!../shared/text",
+                      "!../shared/text.ts",
+                      "./**/../**"
+                    ],
+                    "message": "render.ts draws steps: it imports the run core, shared helpers and Claude Code's types only."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["relay/src/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "claude-code": "The relay runs outside Claude Code."
+                },
+                "patterns": [
+                  {
+                    "group": ["../../**", "./../../**", "!../../hooks/harness/core/wire-relay.ts", "./**/../**"],
+                    "message": "The relay is its own process: of via's code it reads only the lines it prints and reads (hooks/harness/core/wire-relay.ts)."
+                  },
+                  {
+                    "group": ["claude-code/*"],
+                    "message": "The relay runs outside Claude Code."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["tests/**", "relay/test/**", "relay/checks/**", "mcp/test/**", "**/*.test.*", "!relay/test/support/backstop.mts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "setTimeout": "A test waits on the event it needs, not on time; a backstop goes through relay/test/support/backstop.mts.",
+                  "setInterval": "A test waits on the event it needs, not on time; a backstop goes through relay/test/support/backstop.mts.",
+                  "setImmediate": "A test waits on the event it needs, not on time; a backstop goes through relay/test/support/backstop.mts.",
+                  "globalThis": "A test names no timer, through globalThis or otherwise: it waits on the event it needs.",
+                  "global": "A test names no timer, through global or otherwise: it waits on the event it needs.",
+                  "AbortSignal": "A test waits on the event it needs, not on time: use an AbortController, not AbortSignal.timeout."
+                }
+              }
+            },
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "timers": "A test waits on the event it needs, not on time.",
+                  "node:timers": "A test waits on the event it needs, not on time.",
+                  "timers/promises": "A test waits on the event it needs, not on time.",
+                  "node:timers/promises": "A test waits on the event it needs, not on time."
+                },
+                "patterns": [
+                  {
+                    "group": ["./**/*.js", "./**/*.mjs", "./**/*.cjs", "../**/*.js", "../**/*.mjs", "../**/*.cjs"],
+                    "message": "A test and its helpers are TypeScript (.ts, .mts), so they are type-checked."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["mcp/test/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "timers": "A test waits on the event it needs, not on time.",
+                  "node:timers": "A test waits on the event it needs, not on time.",
+                  "timers/promises": "A test waits on the event it needs, not on time.",
+                  "node:timers/promises": "A test waits on the event it needs, not on time.",
+                  "claude-code": "The step server runs outside via's hooks."
+                },
+                "patterns": [
+                  {
+                    "group": ["./**/*.js", "./**/*.mjs", "./**/*.cjs", "../**/*.js", "../**/*.mjs", "../**/*.cjs"],
+                    "message": "A test and its helpers are TypeScript (.ts, .mts), so they are type-checked."
+                  },
+                  {
+                    "group": ["../../**", "./../../**", "./**/../**"],
+                    "message": "The step server runs in its own process: it imports none of via's code."
+                  },
+                  {
+                    "group": ["claude-code/*"],
+                    "message": "The step server runs outside via's hooks."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

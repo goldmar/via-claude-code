@@ -1,8 +1,32 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { type Asking, type Pending, showQuestions } from '../hooks/steer'
+import type { Ask } from '../hooks/harness/adapter'
+import { type Asking, answerAsk, type Inbox, type Pending, showQuestions } from '../hooks/questions/steer'
 
-import { agentInfo, arrange, bottom, ENV, hang, hold, lines, node, run, type Spawn, split, type Write } from './helpers'
+import {
+  agentInfo,
+  arrange,
+  bottom,
+  DATA,
+  ENV,
+  expectPiSpawn,
+  hang,
+  hold,
+  idle,
+  lines,
+  node,
+  ROOT,
+  run,
+  type Spawn,
+  split,
+  type Write,
+} from './helpers'
+
+const say = (messageId: string, text: string) => ({
+  sessionId: 'pi-a1',
+  update: { content: { type: 'text', text }, messageId, sessionUpdate: 'agent_message_chunk' },
+})
+const OPENING = [{ relay: 'session', sessionId: 'pi-a1' }, { relay: 'model', name: 'openrouter/kimi' }, { relay: 'steered' }]
 
 test('a SendMessage to a live pi agent is steered into its inbox', async ($, on) => {
   const clock = mock.clock(on)
@@ -14,14 +38,12 @@ test('a SendMessage to a live pi agent is steered into its inbox', async ($, on)
   await clock.settle()
   const delivered = await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'also do B', tool_use_id: 't' })
   expect(delivered.result).toEqual({ success: true, message: 'Delivered to the running pi agent; pi reads it at its next step.' })
-  expect(writes.at(-1)?.path).toBe('/home/u/.claude/via/inbox/pi-a1.jsonl')
+  expect(writes.at(-1)?.path).toBe(`${DATA}/inbox/pi-a1.jsonl`)
   expect(writes.at(-1)?.text.split('\n')).toContain(JSON.stringify('also do B'))
   await clock.advance(30 * 60 * 1000)
   await pending
 })
 
-// Captured 2026-10-28: a message typed into a running via agent's view reaches it only as this attachment,
-// at its next step, which no model reads.
 const TYPED = (text: string) =>
   `<system-reminder>\nThe user sent a new message while you were working:\n${text}\n\nThis is how Claude Code surfaces messages the user sends mid-turn — within the running turn, often alongside the next tool result, rather than as a separate conversation turn. Address the message above as you continue this turn.\n</system-reminder>`
 const QUEUED = (agentId: string, text: string) => ({
@@ -47,7 +69,7 @@ test("a message typed into a running pi agent's view is steered into its inbox, 
   const pending = run($)
   await clock.settle()
   await $.session.append(QUEUED('a1', 'also do B\non two lines'))
-  expect(writes.at(-1)?.path).toBe('/home/u/.claude/via/inbox/pi-a1.jsonl')
+  expect(writes.at(-1)?.path).toBe(`${DATA}/inbox/pi-a1.jsonl`)
   expect(writes.at(-1)?.text.split('\n')).toContain(JSON.stringify('also do B\non two lines'))
   await $.session.append(QUEUED('a1', 'interrupt: stop and do C'))
   expect(writes.at(-1)?.text.split('\n')).toContain(JSON.stringify({ interrupt: 'stop and do C' }))
@@ -72,7 +94,6 @@ test("a queued delivery the person did not type, or whose framing is not a typed
   const pending = run($)
   await clock.settle()
   const before = writes.length
-  // Found by review: a nested agent's end, a peer's or a channel's message ride the same attachment.
   await $.session.append({ ...QUEUED('a1', 'from a notification'), origin: { kind: 'task-notification' } })
   const raw = { type: 'text' as const, text: '<task-notification>\n<status>completed</status>\n</task-notification>' }
   await $.session.append({ ...QUEUED('a1', 'x'), message: { ...QUEUED('a1', 'x').message, content: [raw] } })
@@ -129,22 +150,15 @@ test('the inbox is cleared when the pi run ends', async ($, on) => {
   expect(writes.at(-1)?.text).toContain('also do B')
   await clock.advance(30 * 60 * 1000)
   await pending
-  expect(writes.at(-1)).toEqual({ path: '/home/u/.claude/via/inbox/pi-a1.jsonl', text: '' })
+  expect(writes.at(-1)).toEqual({ path: `${DATA}/inbox/pi-a1.jsonl`, text: '' })
 })
 
 test('a steer pi consumed is not reported as undelivered', async ($, on) => {
   const clock = mock.clock(on)
   const spawns: Spawn[] = []
   const writes: Write[] = []
-  const prompt = [
-    { type: 'message_start', message: { role: 'assistant', provider: 'openrouter', model: 'kimi' } },
-    { type: 'message_end', message: { role: 'user' } },
-  ]
-  const steered = [
-    { type: 'message_end', message: { role: 'user' } },
-    { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'all done' } },
-    { type: 'message_end', message: { role: 'assistant', usage: {} } },
-  ]
+  const prompt = OPENING
+  const steered = [{ relay: 'steered' }, say('msg_1', 'all done'), idle('pi-a1', 'end_turn', { outputTokens: 4 })]
   const runControl = hold(on, spawns, writes, prompt, steered)
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
   const pending = run($)
@@ -163,14 +177,8 @@ test('a steer pi never took is named as undelivered', async ($, on) => {
   const clock = mock.clock(on)
   const spawns: Spawn[] = []
   const writes: Write[] = []
-  const prompt = [
-    { type: 'message_start', message: { role: 'assistant', provider: 'openrouter', model: 'kimi' } },
-    { type: 'message_end', message: { role: 'user' } },
-  ]
-  const finished = [
-    { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'all done' } },
-    { type: 'message_end', message: { role: 'assistant', usage: {} } },
-  ]
+  const prompt = OPENING
+  const finished = [say('msg_1', 'all done'), idle('pi-a1', 'end_turn', { outputTokens: 4 })]
   const runControl = hold(on, spawns, writes, prompt, finished)
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
   const pending = run($)
@@ -185,7 +193,7 @@ test('a steer pi never took is named as undelivered', async ($, on) => {
   expect(result.answer.indexOf('Not delivered before pi finished')).toBeLessThan(result.answer.indexOf('— answered by pi'))
 })
 
-test('with no home folder there is no inbox, never the shared /tmp, and a SendMessage becomes a follow-up', async ($, on) => {
+test('with no home folder, so no plugin data folder, pi-acp cannot be installed, never the shared /tmp, and a SendMessage becomes a follow-up', async ($, on) => {
   const clock = mock.clock(on)
   const spawns: Spawn[] = []
   const writes: Write[] = []
@@ -201,9 +209,10 @@ test('with no home folder there is no inbox, never the shared /tmp, and a SendMe
   await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'also do B', tool_use_id: 't' })
   expect(called).toBe(true)
   expect(writes).toEqual([])
-  expect(spawns[0]?.env).toEqual({ PI_INBOX: '' })
+  expect(spawns).toEqual([])
   await clock.advance(30 * 60 * 1000)
-  await pending
+  const { result } = await pending
+  expect(result.answer).toContain("could not get via's plugin data folder from Claude Code to install pi-acp into")
 })
 
 test('an inbox that cannot be written means no steering, not a failed run', async ($, on) => {
@@ -211,18 +220,18 @@ test('an inbox that cannot be written means no steering, not a failed run', asyn
   arrange(on, spawns, split(lines), 0, [], 'reject')
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
   const { result } = await run($)
-  expect(spawns[0]?.env).toEqual({ PI_INBOX: '' })
+  expect(spawns[0]?.env).toEqual({ RELAY_POLICY: 'ask', PI_SKIP_VERSION_CHECK: '1' })
   expect(result.answer.endsWith('all done\n\n— answered by pi, openrouter/kimi')).toBe(true)
 })
 
-test('USERPROFILE stands in for HOME', async ($, on) => {
+test("the inbox is in via's plugin data folder, whatever the home folder is", async ($, on) => {
   const clock = mock.clock(on)
   const spawns: Spawn[] = []
   hang(on, spawns, [], { USERPROFILE: 'C:/Users/u' })
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
   const pending = run($)
   await clock.settle()
-  expect(spawns[0]?.env).toEqual({ PI_INBOX: 'C:/Users/u/.claude/via/inbox/pi-a1.jsonl' })
+  expectPiSpawn(spawns[0], ROOT)
   await clock.advance(30 * 60 * 1000)
   await pending
 })
@@ -246,21 +255,11 @@ test('an interrupt: message aborts the running pi step, then runs on the same se
     if (e.text.includes('"interrupt"')) interrupted()
     return { value: undefined }
   })
-  const start = { type: 'message_start', message: { role: 'assistant', provider: 'openrouter', model: 'kimi' } }
   on('process.spawn', async function* (_, e) {
     spawns.push({ argv: [...e.argv], input: e.input, env: e.env })
     if (spawns.length === 1) {
-      yield {
-        stream: 'stdout' as const,
-        text: `${JSON.stringify(start)}\n${JSON.stringify({ type: 'tool_execution_start', toolName: 'bash', args: { command: 'sleep 30' } })}\n`,
-      }
+      yield { stream: 'stdout' as const, text: `${OPENING.map((event) => JSON.stringify(event)).join('\n')}\n` }
       await asked
-      // What pi prints when its extension aborts the step (captured from pi -p --mode json).
-      const aborted = {
-        type: 'message_end',
-        message: { role: 'assistant', stopReason: 'error', errorMessage: 'This operation was aborted', usage: { input: 1, output: 1 } },
-      }
-      yield { stream: 'stdout' as const, text: `${JSON.stringify(aborted)}\n` }
       return { value: { code: 0, signal: null } }
     }
     yield { stream: 'stdout' as const, text: lines }
@@ -278,9 +277,8 @@ test('an interrupt: message aborts the running pi step, then runs on the same se
   expect(writes.find((w) => w.text.includes('"interrupt"'))?.text.split('\n')).toContain(JSON.stringify({ interrupt: 'stop and do C' }))
   const { chunks, result } = await pending
   expect(spawns).toHaveLength(2)
-  // pi's session id is fixed per agent, so the same argv resumes the same session.
   expect(spawns[1]?.argv).toEqual(spawns[0]?.argv)
-  expect(spawns[1]?.argv).toEqual(expect.arrayContaining(['--session-id', 'pi-a1']))
+  expect(spawns[1]?.env?.RELAY_SESSION).toBe('pi-a1')
   expect(spawns[1]?.input).toBe('also do B\n\nstop and do C')
   expect(result.answer).toBe('all done\n\n— answered by pi, openrouter/kimi')
   expect(result.answer).not.toContain('aborted')
@@ -309,11 +307,7 @@ test('an interrupt that lands after pi finished keeps the answer and names the i
   const clock = mock.clock(on)
   const spawns: Spawn[] = []
   const writes: Write[] = []
-  const done = [
-    { type: 'message_start', message: { role: 'assistant', provider: 'openrouter', model: 'kimi' } },
-    { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'all done' } },
-    { type: 'message_end', message: { role: 'assistant', usage: { input: 1, output: 1 } } },
-  ]
+  const done = [...OPENING, say('msg_1', 'all done'), idle('pi-a1', 'end_turn', { outputTokens: 1 })]
   const { release } = hold(on, spawns, writes, done, [])
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
   const pending = run($)
@@ -327,14 +321,194 @@ test('an interrupt that lands after pi finished keeps the answer and names the i
   expect(result.answer).toContain('too late')
 })
 
+async function answeredAsk(ask: Ask, harness: string, answer: string) {
+  const inbox: Inbox = { name: harness, path: `${DATA}/inbox/${harness}-a1.jsonl`, files: `${DATA}/files/${harness}-a1`, lines: [] }
+  const inboxes = new Map([['a1', inbox]])
+  const shown: { question: string; labels: string[] }[] = []
+  const writes: Write[] = []
+  const dollar = {
+    ui: {
+      notify: async () => undefined,
+      ask: async (question: string, labels: readonly string[]) => {
+        shown.push({ question, labels: [...labels] })
+        return answer
+      },
+    },
+    fs: {
+      write: async (path: string, text: string) => {
+        writes.push({ path, text })
+        return undefined
+      },
+    },
+  } as never
+  await answerAsk(dollar, { inboxes, agentId: 'a1', inbox, ask, harness })
+  return { shown, writes }
+}
+
+test('a pi confirm with a message asks with that message under its title', async () => {
+  const asked = await answeredAsk(
+    {
+      id: 'pi-1',
+      title: 'Delete the staging database',
+      kind: 'other',
+      dialog: 'confirm',
+      message: 'It removes every staging table.\nThis cannot be undone.',
+      options: [
+        { optionId: 'yes', name: 'Yes', kind: 'allow_once' },
+        { optionId: 'no', name: 'No', kind: 'reject_once' },
+      ],
+    },
+    'pi',
+    'Yes',
+  )
+  expect(asked.shown).toEqual([
+    {
+      question: 'pi asks: Delete the staging database?\n\nIt removes every staging table. ⏎ This cannot be undone.',
+      labels: ['Yes', 'No'],
+    },
+  ])
+  expect(asked.writes.at(-1)?.text).toContain(JSON.stringify({ answer: 'pi-1', optionId: 'yes' }))
+})
+
+test('a pi select shows every choice by name and the second choice picked goes back', async () => {
+  const asked = await answeredAsk(
+    {
+      id: 'pi-2',
+      title: 'Choose an environment',
+      kind: 'other',
+      dialog: 'select',
+      options: [
+        { optionId: 'choice-0', name: 'staging', kind: 'allow_once' },
+        { optionId: 'choice-1', name: 'prod', kind: 'allow_once' },
+        { optionId: 'choice-2', name: 'dev', kind: 'allow_once' },
+      ],
+    },
+    'pi',
+    'prod',
+  )
+  expect(asked.shown[0]?.labels).toEqual(['staging', 'prod', 'dev'])
+  expect(asked.shown[0]?.question).toBe('pi asks: Choose an environment?')
+  expect(asked.writes.at(-1)?.text).toContain(JSON.stringify({ answer: 'pi-2', optionId: 'choice-1' }))
+})
+
+test('a pi select whose choices read as refusals still shows every choice, each sending its own id', async () => {
+  const asked = await answeredAsk(
+    {
+      id: 'pi-4',
+      title: 'Next step:',
+      kind: 'other',
+      dialog: 'select',
+      options: [
+        { optionId: 'choice-0', name: 'Continue', kind: 'allow_once' },
+        { optionId: 'choice-1', name: 'Cancel', kind: 'reject_once' },
+        { optionId: 'choice-2', name: 'Abort', kind: 'reject_once' },
+      ],
+    },
+    'pi',
+    'Abort',
+  )
+  expect(asked.shown[0]?.labels).toEqual(['Continue', 'Cancel', 'Abort'])
+  expect(asked.shown[0]?.question).toBe('pi asks: Next step?')
+  expect(asked.writes.at(-1)?.text).toContain(JSON.stringify({ answer: 'pi-4', optionId: 'choice-2' }))
+})
+
+test('a pi confirm with no message still reads as its question, and a one-choice select too', async () => {
+  const confirm = await answeredAsk(
+    {
+      id: 'pi-5',
+      title: 'Overwrite config.json?',
+      kind: 'other',
+      dialog: 'confirm',
+      options: [
+        { optionId: 'yes', name: 'Yes', kind: 'allow_once' },
+        { optionId: 'no', name: 'No', kind: 'reject_once' },
+      ],
+    },
+    'pi',
+    'No',
+  )
+  expect(confirm.shown).toEqual([{ question: 'pi asks: Overwrite config.json?', labels: ['Yes', 'No'] }])
+  expect(confirm.writes.at(-1)?.text).toContain(JSON.stringify({ answer: 'pi-5', optionId: 'no' }))
+  const single = await answeredAsk(
+    {
+      id: 'pi-6',
+      title: 'Pick a target',
+      kind: 'other',
+      dialog: 'select',
+      options: [{ optionId: 'choice-0', name: 'staging', kind: 'allow_once' }],
+    },
+    'pi',
+    'staging',
+  )
+  expect(single.shown[0]?.question).toBe('pi asks: Pick a target?')
+  expect(single.writes.at(-1)?.text).toContain(JSON.stringify({ answer: 'pi-6', optionId: 'choice-0' }))
+})
+
+test('a pi select of six shows three choices and Deny, and a typed fifth name picks that choice', async () => {
+  const asked = await answeredAsk(
+    {
+      id: 'pi-3',
+      title: 'Choose an environment',
+      kind: 'other',
+      dialog: 'select',
+      options: [
+        { optionId: 'choice-0', name: 'alpha', kind: 'allow_once' },
+        { optionId: 'choice-1', name: 'beta', kind: 'allow_once' },
+        { optionId: 'choice-2', name: 'gamma', kind: 'allow_once' },
+        { optionId: 'choice-3', name: 'delta', kind: 'allow_once' },
+        { optionId: 'choice-4', name: 'epsilon', kind: 'allow_once' },
+        { optionId: 'choice-5', name: 'zeta', kind: 'allow_once' },
+      ],
+    },
+    'pi',
+    '  EPSILON  ',
+  )
+  expect(asked.shown[0]?.labels).toEqual(['alpha', 'beta', 'gamma', 'Deny'])
+  expect(asked.writes.at(-1)?.text).toContain(JSON.stringify({ answer: 'pi-3', optionId: 'choice-4' }))
+})
+
+test("a codex-style ask still shows its first allow and its deny in today's words", async () => {
+  const asked = await answeredAsk(
+    {
+      id: '7-k1-1',
+      title: 'Run command',
+      kind: 'execute',
+      command: 'rm -rf build',
+      options: [
+        { optionId: 'approved', name: 'Yes', kind: 'allow_once' },
+        { optionId: 'approved-for-session', name: 'Always', kind: 'allow_always' },
+        { optionId: 'abort', name: 'No', kind: 'reject_once' },
+      ],
+    },
+    'codex',
+    'Yes',
+  )
+  expect(asked.shown).toEqual([{ question: 'codex wants to run `rm -rf build`. Allow it?', labels: ['Yes', 'No'] }])
+  expect(asked.writes.at(-1)?.text).toContain(JSON.stringify({ answer: '7-k1-1', optionId: 'approved' }))
+})
+
+test("another harness's ask keeps today's words, even with several allows or a dialog kind only pi gives", async () => {
+  const options = [
+    { optionId: 'approved', name: 'Yes', kind: 'allow_once' },
+    { optionId: 'approved-cmd', name: 'Yes for this command', kind: 'allow_once' },
+    { optionId: 'abort', name: 'No', kind: 'reject_once' },
+  ]
+  const several = await answeredAsk({ id: '7-k1-2', title: 'Run command', kind: 'execute', command: 'make', options }, 'codex', 'No')
+  expect(several.shown).toEqual([{ question: 'codex wants to run `make`. Allow it?', labels: ['Yes', 'No'] }])
+  const claimed = await answeredAsk(
+    { id: '7-k1-3', title: 'Run command', kind: 'execute', command: 'make', dialog: 'select', message: 'Pick Yes.', options },
+    'codex',
+    'No',
+  )
+  expect(claimed.shown).toEqual([{ question: 'codex wants to run `make`. Allow it?', labels: ['Yes', 'No'] }])
+})
+
 test('a dialog whose question the harness closed is answered at once with no answers, though the person never answered', async () => {
   const stop = new AbortController()
   const question = { question: 'Ship it?', header: 'Ship', multiSelect: false, options: [{ label: 'Yes' }, { label: 'No' }] }
   const pending: Pending = { id: 1, questions: [question] as never, stop: stop.signal, done: new Promise(() => {}) }
   const w: Asking = { asking: new Map([[1, pending]]), asked: 1, interactive: true, background: new Set() }
-  // No askUserQuestionTimeout: only the harness closing the question can end this dialog.
   const $ = { settings: { read: async () => undefined }, viaQuestions: { away: async () => false } } as never
-  // The person never answers: Claude Code's dialog, beneath via's hook, never settles.
   const person = (() => new Promise<never>(() => {})) as never
   const shown = showQuestions(w, $, { questions: [question] } as never, person)
   stop.abort()

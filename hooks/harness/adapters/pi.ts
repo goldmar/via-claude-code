@@ -1,0 +1,93 @@
+import type { Adapter } from '../adapter'
+import { relayEvents } from '../core/relay-events'
+import { type AcpSpec, acpStart } from '../spec'
+
+const THINKING = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+
+const READ_TOOLS = new Set(['read', 'grep', 'find', 'ls'])
+const readsOnly = (tools: string) => tools.split(',').every((tool) => READ_TOOLS.has(tool.trim()))
+
+export const PI: AcpSpec = {
+  name: 'pi',
+  command: ['pi-acp'],
+  steer: 'steering',
+  thinking: 'thought_level',
+  modes: {
+    readOnly: { policy: 'deny' },
+    bypassPermissions: { policy: 'allow' },
+    dontAsk: { policy: 'deny' },
+    default: { policy: 'ask' },
+    acceptEdits: { policy: 'ask' },
+    auto: { policy: 'ask' },
+  },
+}
+
+export const pi = {
+  name: 'pi',
+  bin: 'pi',
+  about: "pi CLI agent: any provider's model, own tools (edits files).",
+  catalogue: {
+    argv: ['pi', '--list-models'],
+    preferred: {
+      file: '.pi/agent/settings.json',
+      pick: (text: string) => {
+        try {
+          const settings = JSON.parse(text) as { defaultProvider?: unknown; defaultModel?: unknown }
+          return typeof settings.defaultProvider === 'string' && typeof settings.defaultModel === 'string'
+            ? `${settings.defaultProvider}/${settings.defaultModel}`
+            : undefined
+        } catch {
+          return undefined
+        }
+      },
+    },
+    ids: (stdout: string) =>
+      stdout
+        .split('\n')
+        .slice(1)
+        .map((line) => line.trim().split(/\s+/))
+        .filter((cells) => cells.length >= 2)
+        .map(([provider, model]) => `${provider}/${model}`),
+  },
+  readOnly: 'enforced',
+  thinking: THINKING,
+  steer: true,
+  defaultModel: true,
+  models: 'pi --list-models <search> finds patterns.',
+  relay: {
+    install: {
+      package: 'pi-acp',
+      folder: 'relay/pi-acp',
+      entry: 'node_modules/pi-acp/dist/index.js',
+    },
+  },
+  start: ({ choice, prompt, session, root, inbox, files, mode, installed }) => {
+    if (installed === undefined) throw new Error('pi-acp is not installed')
+    return acpStart(PI, {
+      root,
+      prompt,
+      readOnly: choice.tools ? readsOnly(choice.tools) : false,
+      mode,
+      inbox,
+      files,
+      session,
+      model: choice.model,
+      thinking: choice.thinking,
+      command: ['node', installed],
+      env: {
+        PI_SKIP_VERSION_CHECK: '1',
+        ...(choice.tools
+          ? {
+              PI_ACP_PI_COMMAND: `${root}/relay/pi-tools.sh`,
+              VIA_PI_TOOLS: choice.tools,
+              ...(readsOnly(choice.tools) ? { VIA_PI_NA: '1' } : {}),
+            }
+          : {}),
+      },
+    })
+  },
+  sessionOf: (agentId) => `pi-${agentId}`,
+  reopen: { argv: (session) => ['pi', '--session', session], midRun: false },
+  events: () => relayEvents('pi'),
+  model: () => undefined,
+} as const satisfies Adapter

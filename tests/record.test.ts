@@ -1,7 +1,6 @@
 import { expect, test } from 'claude-code/testing'
-import { createRecord, type Records, recordOf, updateRecord } from '../hooks/record'
+import { createRecord, forgetRecord, type Records, recordOf, updateRecord } from '../hooks/agents/record'
 
-// The two nouns a record touches; the rest of the engine is never reached.
 type Engine = Parameters<typeof createRecord>[1]
 
 function memory() {
@@ -41,7 +40,14 @@ test('a new process reads the record another process wrote, with its latest chan
   await createRecord(old, $, 'a1', { harness: 'codex', handback: true, mode: 'auto' })
   await updateRecord(old, $, 'a1', { report: 'done', handedBack: true })
   const fresh: Records = { records: new Map() }
-  expect(await recordOf(fresh, $, 'a1')).toEqual({ harness: 'codex', handback: true, mode: 'auto', report: 'done', handedBack: true })
+  expect(await recordOf(fresh, $, 'a1')).toEqual({
+    harness: 'codex',
+    handback: true,
+    mode: 'auto',
+    sessionStored: true,
+    report: 'done',
+    handedBack: true,
+  })
 })
 
 test('a store that refuses leaves the record in memory, and the step goes on', async () => {
@@ -63,7 +69,6 @@ test('a store that refuses leaves the record in memory, and the step goes on', a
   await createRecord(w, $, 'a1', { harness: 'pi', handback: false, mode: 'default' })
   expect(await recordOf(w, $, 'a1')).toMatchObject({ harness: 'pi' })
   expect(await recordOf(w, $, 'a2')).toBeUndefined()
-  // Said once, however many reads and writes fail.
   expect(logged).toHaveLength(1)
   expect(logged[0]).toContain('runs read-only, without its last answer')
 })
@@ -86,4 +91,28 @@ test("0.8's roster is removed from the store", async () => {
   const w: Records = { records: new Map() }
   await createRecord(w, $, 'a1', { harness: 'pi', handback: false, mode: 'default' })
   expect(held.has('agents')).toBe(false)
+})
+
+test('forgetting an agent writes its id to forgotten-ids, capped at the last 200', async () => {
+  const { held, $ } = memory()
+  const w: Records = { records: new Map([['a1', { harness: 'pi', handback: false, mode: 'default' }]]) }
+  held.set('agent:a1', { harness: 'pi', handback: false, mode: 'default' })
+  held.set('agent-ids', ['a1'])
+  await forgetRecord(w, $, 'a1')
+  expect(w.records.has('a1')).toBe(false)
+  expect(held.has('agent:a1')).toBe(false)
+  expect(held.get('agent-ids')).toEqual([])
+  expect(held.get('forgotten-ids')).toEqual(['a1'])
+  w.records.set('a2', { harness: 'pi', handback: false, mode: 'default' })
+  held.set('agent:a2', { harness: 'pi', handback: false, mode: 'default' })
+  held.set('agent-ids', ['a2'])
+  held.set(
+    'forgotten-ids',
+    Array.from({ length: 200 }, (_, index) => `f${index}`),
+  )
+  await forgetRecord(w, $, 'a2')
+  const forgotten = held.get('forgotten-ids') as string[]
+  expect(forgotten).toHaveLength(200)
+  expect(forgotten[0]).toBe('f1')
+  expect(forgotten.at(-1)).toBe('a2')
 })

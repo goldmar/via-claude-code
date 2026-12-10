@@ -1,42 +1,14 @@
-import type { EngineInterface, Register } from 'claude-code'
-import { drawCall, drawGroup } from './acp/render'
-import { answerCall, CHILD_CALL, endJob, SEND_CALL, STEP_CALL, waitStep } from './acp/steps'
-import type { Adapter } from './adapter'
-import { AGENTS_SPEC, agentsCall } from './agents'
-import { waitChild, woken } from './children'
-import { respond, textChunks } from './handback'
-import { HARNESSES } from './harnesses'
-import { cachedModels, refreshModels } from './models'
-import { descriptionOf, isModel, promptOf } from './prompt'
-import { createRecord, recordOf, updateRecord } from './record'
-import { notActivePrompt } from './run'
-import { answerQuestion, awayWait, sendMessage, showQuestions, steer, typed } from './steer'
-import { adapterOf, turnStep } from './turn'
+import type { AgentSpawnInput, AgentSpawnResult, EngineInterface, On, Register } from 'claude-code'
+import { createRecord, recordOf, updateRecord } from './agents/record'
+import type { Adapter } from './harness/adapter'
+import { HARNESSES } from './harness/harnesses'
+import { isModel, promptOf } from './harness/prompt'
+import { woken } from './nested/core/children'
+import { steer, typed } from './questions/steer'
+import { onChecks, onLifecycle, onRender, onStarting, onTools, onTurnStep, sizeWindow } from './register-handlers'
+import { CHILD_CALL } from './run/core/steps'
 import type { World } from './world'
 
-// Only harnesses installed at session start get an agent type: each description rides on every request.
-async function onPath($: Pick<EngineInterface, 'env' | 'fs'>, bin: string): Promise<boolean> {
-  const path = (await $.env.get('PATH')) ?? ''
-  const dirs = path.split(path.includes(';') ? ';' : ':').filter(Boolean)
-  const found = await Promise.all(
-    dirs.flatMap((dir) =>
-      [bin, `${bin}.exe`].map((name) =>
-        $.fs.stat(`${dir}/${name}`).then(
-          (s) => s.kind === 'file',
-          () => false,
-        ),
-      ),
-    ),
-  )
-  return found.includes(true)
-}
-
-// A teammate's messages arrive wrapped (<teammate-message teammate_id=… summary=…>task</teammate-message>):
-// the harness gets the task alone, so its prompt lines (model:, tools:) are read from its top.
-// Only a message that is nothing but envelopes is unwrapped. One linear pass: an attribute may hold a
-// quoted >, and a message full of unclosed openers must not cost quadratic time.
-// A SendMessage to a via agent that has answered resumes it with the message wrapped, so a slash
-// command or a prompt line in it would not be at the top: codex-acp runs /compact only there.
 const SENT = 'The coordinator sent a message while you were working:\n'
 const ADDRESS = '\n\nAddress this before completing your current task.'
 function fromCoordinator(text: string): string | undefined {
@@ -45,76 +17,163 @@ function fromCoordinator(text: string): string | undefined {
 }
 const OPEN = '<teammate-message'
 const CLOSE = '</teammate-message>'
+const skipSpace = (text: string, from: number): number => {
+  let at = from
+  while (at < text.length && /\s/.test(text[at] as string)) at += 1
+  return at
+}
+
+const quoteAfter = (quote: string, character: string): string => {
+  if (quote) return character === quote ? '' : quote
+  return character === '"' || character === "'" ? character : ''
+}
+
+function tagEnd(text: string, from: number): number {
+  let quote = ''
+  let end = from
+  for (; end < text.length; end += 1) {
+    const character = text[end] as string
+    if (!quote && character === '>') break
+    quote = quoteAfter(quote, character)
+  }
+  return end
+}
+
+const trimmedBody = (body: string): string => body.replace(/^\r?\n/, '').replace(/\r?\n$/, '')
+
+function messageAt(text: string, at: number): { body: string; next: number } | undefined {
+  if (!text.startsWith(OPEN, at) || !/[\s>]/.test(text[at + OPEN.length] ?? '')) return undefined
+  const end = tagEnd(text, at + OPEN.length)
+  const close = text.indexOf(CLOSE, end + 1)
+  if (end >= text.length || close < 0) return undefined
+  return { body: trimmedBody(text.slice(end + 1, close)), next: close + CLOSE.length }
+}
+
+function messagesIn(text: string): string[] | undefined {
+  const inner: string[] = []
+  let at = skipSpace(text, 0)
+  while (at < text.length) {
+    const taken = messageAt(text, at)
+    if (taken === undefined) return undefined
+    inner.push(taken.body)
+    at = skipSpace(text, taken.next)
+  }
+  return inner
+}
+
 export function unwrapped(text: string): string {
   const sent = fromCoordinator(text)
   if (sent !== undefined) return sent
-  const inner: string[] = []
-  let at = 0
-  for (;;) {
-    while (at < text.length && /\s/.test(text[at] as string)) at += 1
-    if (at === text.length) break
-    if (!text.startsWith(OPEN, at) || !/[\s>]/.test(text[at + OPEN.length] ?? '')) return text
-    // The opening tag ends at the first > outside quotes.
-    let quote = ''
-    let end = at + OPEN.length
-    for (; end < text.length; end += 1) {
-      const c = text[end] as string
-      if (quote) quote = c === quote ? '' : quote
-      else if (c === '"' || c === "'") quote = c
-      else if (c === '>') break
-    }
-    const close = text.indexOf(CLOSE, end + 1)
-    if (end >= text.length || close < 0) return text
-    inner.push(
-      text
-        .slice(end + 1, close)
-        .replace(/^\r?\n/, '')
-        .replace(/\r?\n$/, ''),
-    )
-    at = close + CLOSE.length
-  }
-  return inner.length > 0 ? inner.join('\n\n') : text
+  const inner = messagesIn(text)
+  return inner !== undefined && inner.length > 0 ? inner.join('\n\n') : text
 }
 
-// The tool of the server plugin.json declares as `step`, named as Claude Code names a plugin's server.
 const STEP = 'mcp__plugin_via_step__step'
-// The agents tool, as Claude Code names a tool a plugin registers: mcp__<plugin>__<name>.
-const AGENTS = 'mcp__via__agents'
 
-const CLAUDE = /claude|opus|sonnet|haiku|fable/i
-const KEPT = 4
-const DROPPED = "Earlier steps of this run were dropped from Claude Code's copy; the harness still has them."
-
-// Claude Code reads a via agent's usage as its own context and refuses a step past the window, 200k for
-// a model it does not know. This variable sizes only such models; with a gateway model on the main loop
-// it would size that too, so via sets it only while Claude is the main model, and never over the
-// person's own value. via's value is told apart by being exactly RAISED, so a reload or a /model
-// switch undoes only via's. The process's children inherit it, as any variable.
-const RAISED = String(1e9)
-async function sizeWindow($: Pick<EngineInterface, 'env'>, main: string): Promise<void> {
-  const now = await $.env.get('CLAUDE_CODE_MAX_CONTEXT_TOKENS')
-  if (now !== undefined && now !== RAISED) return
-  if (CLAUDE.test(main)) {
-    if (now === undefined) await $.env.set('CLAUDE_CODE_MAX_CONTEXT_TOKENS', RAISED)
-  } else if (now === RAISED) await $.env.set('CLAUDE_CODE_MAX_CONTEXT_TOKENS', undefined)
-}
-
-// What the run will ask for, as turn.ts chooses it; the harness's own default is unknown until it answers.
 function choiceOf(world: World, adapter: Adapter, prompt: string): { model?: string; thinking?: string } {
   const asked = promptOf(unwrapped(prompt), adapter)
   const fallback = adapter.defaultModel && isModel(world.defaultModel) ? world.defaultModel : undefined
   return { model: asked.model ?? fallback, thinking: asked.thinking }
 }
 
-// The permission mode's own ask, for its decider (auto mode's classifier): not a rule's, a setting's, a hook's or a plugin's.
-const modeAsks = (v: { decision: string; rule?: string; hook?: string; setting?: string; plugin?: string }) =>
-  v.decision === 'ask' && !v.rule && !v.hook && !v.setting && !v.plugin
+function handsBack(event: { permissionMode?: string; isTeammate?: boolean; workflow?: unknown; fork?: boolean }): boolean {
+  return event.permissionMode === 'auto' && !event.isTeammate && event.workflow === undefined && !event.fork
+}
 
-// Auto mode asks a local agent to end with a SubagentHandback; the engine's reminder is not in
-// session.messages, so the spawn's terms are kept. A remote spawn has no field here (isolation is on
-// AgentSpec, not AgentSpawnInput), and background cannot tell it from any other background spawn.
-function handsBack(e: { permissionMode?: string; isTeammate?: boolean; workflow?: unknown; fork?: boolean }): boolean {
-  return e.permissionMode === 'auto' && !e.isTeammate && e.workflow === undefined && !e.fork
+type Spawn = {
+  world: World
+  e: AgentSpawnInput
+  next: (event: AgentSpawnInput) => Promise<AgentSpawnResult>
+}
+
+type Host = Pick<EngineInterface, 'plugin' | 'session' | 'store' | 'ui'>
+
+async function spawnedChild({ world, e, next }: Spawn, $: Host, adapter: Adapter, key: string): Promise<AgentSpawnResult> {
+  world.spawns.delete(e.tool_use_id)
+  if (!e.background) {
+    const channel = world.channels.get(key)
+    if (channel) channel.read = true
+    return { deny: "via shows a harness's subagent only as a background agent, and background tasks are off" }
+  }
+  const model = world.channels.get(key)?.model
+  const started = await next({ ...e, model: model ?? adapter.name, ...(model ? { description: `${e.description} · ${model}` } : {}) })
+  if (started.agentId) {
+    world.nested.set(started.agentId, key)
+    world.background.add(started.agentId)
+    await createRecord(world, $, started.agentId, {
+      harness: adapter.name,
+      nested: true,
+      handback: handsBack(e),
+      mode: e.permissionMode ?? 'default',
+      description: e.description,
+    })
+  }
+  return started
+}
+
+async function keepSpawn({ world, e }: Spawn, $: Host, adapter: Adapter, agentId: string): Promise<void> {
+  world.seeds.set(agentId, e.prompt)
+  if (e.background) world.background.add(agentId)
+  else world.background.delete(agentId)
+  const terms = { harness: adapter.name, handback: handsBack(e), mode: e.permissionMode ?? 'default' }
+  const cwd = await $.session.cwd().catch(() => undefined)
+  const kept = await recordOf(world, $, agentId)
+  if (kept !== undefined && !kept.rebuilt)
+    await updateRecord(world, $, agentId, { ...terms, description: e.description || kept.description, cwd: kept.cwd ?? cwd })
+  else await createRecord(world, $, agentId, { ...terms, description: e.description, cwd })
+}
+
+async function spawnedOwn(spawn: Spawn, $: Host, adapter: Adapter | undefined): Promise<AgentSpawnResult> {
+  const { world, e, next } = spawn
+  const choice = adapter && !e.resume ? choiceOf(world, adapter, e.prompt) : undefined
+  const shown = choice && !e.workflow ? [choice.model, choice.thinking].filter(Boolean).join(' · ') : ''
+  const started = await next(
+    adapter && choice ? { ...e, model: choice.model ?? adapter.name, ...(shown ? { description: `${e.description} · ${shown}` } : {}) } : e,
+  )
+  if (started.agentId && adapter) await keepSpawn(spawn, $, adapter, started.agentId)
+  return started
+}
+
+async function spawned(spawn: Spawn, $: Host): Promise<AgentSpawnResult> {
+  const { world, e } = spawn
+  const [plugin, name = ''] = (e.subagentType ?? '').split(':')
+  const adapter = plugin === $.plugin.name ? world.adapters.get(name) : undefined
+  const key = adapter && e.tool_use_id.startsWith(CHILD_CALL) ? world.spawns.get(e.tool_use_id) : undefined
+  return adapter && key !== undefined ? spawnedChild(spawn, $, adapter, key) : spawnedOwn(spawn, $, adapter)
+}
+
+function onAppend(on: On, world: World): void {
+  on('session.append', async ($, event, next) => {
+    const inbox = event.agentId === undefined ? undefined : world.inboxes.get(event.agentId)
+    const theirs = event.origin.kind === 'composer' || event.origin.kind === 'bridge'
+    if (inbox !== undefined && theirs && event.message.type === 'attachment' && event.message.name === 'queued_command') {
+      const message = typed(event.message.content)
+      if (message)
+        await steer($, inbox, message).catch((err: unknown) => $.ui.log(`via could not pass your message to ${inbox.name}: ${String(err)}`))
+    }
+    return next(event)
+  })
+}
+
+function onTurnStart(on: On, world: World): void {
+  on('turn.start', async ($, event, next) => {
+    if (event.agentId === undefined) {
+      await $.session
+        .model()
+        .then((main) => sizeWindow($, main))
+        .catch(() => undefined)
+    } else {
+      const rest = woken(event.text, world.nested)
+      if (rest === '') {
+        world.turns.set(event.turnId, { prompt: '', wake: true })
+        return next(event)
+      }
+      const prompt = unwrapped(rest ?? event.text) || world.seeds.get(event.agentId)
+      world.seeds.delete(event.agentId)
+      if (prompt) world.turns.set(event.turnId, { prompt })
+    }
+    return next(event)
+  })
 }
 
 export const register: Register = (on, options) => {
@@ -122,12 +181,10 @@ export const register: Register = (on, options) => {
   const world: World = {
     adapters: new Map<string, Adapter>(HARNESSES.map((adapter) => [adapter.name, adapter])),
     defaultModel: typeof options.defaultModel === 'string' ? options.defaultModel.trim() : '',
-    // The codexAcp setting: codex-acp's newest, rather than the version via pins.
     latest: new Set(options.codexAcp === 'latest' ? ['codex'] : []),
     timeoutMinutes: typeof asked === 'number' && Number.isFinite(asked) && asked > 0 ? asked : 30,
     turns: new Map(),
     seeds: new Map(),
-    starting: new Map(),
     records: new Map(),
     installs: new Map(),
     others: new Set(),
@@ -142,260 +199,16 @@ export const register: Register = (on, options) => {
     handed: new Map(),
     asking: new Map(),
     asked: 0,
-    // Until the session says otherwise: a session that never starts here has no -p to tell.
     interactive: true,
     background: new Set(),
   }
-  // The engine's bounded wait for a run's next chunk (see waitStep). A noun, so the wait is not charged to the hook.
-  on('engine.create', async (_, e, next) => {
-    const built = await next(e)
-    return {
-      ...built,
-      viaSteps: {
-        wait: ({ agentId, turnId }: { agentId: string; turnId: string }) =>
-          waitStep(world, agentId, turnId, (wake) => built.clock.after(5_000, wake)),
-      },
-      viaChildren: {
-        wait: ({ key }: { key: string }) => waitChild(world, key, (wake) => built.clock.after(5_000, wake)),
-      },
-      viaQuestions: {
-        away: ({ id, ms }: { id: number; ms: number }) => awayWait(world, id, ms, (after, wake) => built.clock.after(after, wake)),
-      },
-    }
-  })
-  on('session.start', async ($, e, next) => {
-    const started = await next(e)
-    world.interactive = e.isInteractive
-    // Best effort: a hook that throws is skipped whole, and the agents below must still register.
-    await $.session
-      .model()
-      .then((main) => sizeWindow($, main))
-      .catch(() => undefined)
-    // Each harness tool call reaches Claude Code as a call to this tool, served by mcp/step.mts, which
-    // runs nothing: its tool.call hook answers with what the harness reported. Bash would look the same,
-    // but a hook that fails is skipped and the real command would run; a call nobody answers fails.
-    // One tool for via's agents on record: list, open, forget. Deferred, so it costs a request nothing until wanted.
-    await $.tool
-      .register({ ...AGENTS_SPEC, isDeferred: true })
-      .catch((error: unknown) => $.ui.log(`via could not add its agents tool: ${String(error)}`))
-    for (const adapter of world.adapters.values()) {
-      if (!(await onPath($, adapter.bin))) continue
-      const models = await cachedModels($, adapter, world.defaultModel)
-      void refreshModels($, adapter).catch(() => undefined)
-      await $.agent.register({
-        name: adapter.name,
-        description: descriptionOf(adapter, models),
-        prompt: notActivePrompt(adapter.name),
-        // Agent: a harness's own subagents show as agents nested under this one (hooks/acp/children.ts).
-        // SendMessage: a harness's question handed to the main agent.
-        tools: [world.tool, 'Agent', 'SendMessage'],
-        model: adapter.name,
-      })
-    }
-    return started
-  })
-
-  // A via agent's own Agent call, for its harness's subagent: approved here, since auto mode's classifier
-  // judges only calls a model's request made, and via makes this one up.
-  // Only the mode's own ask is settled here: a deny, or an ask from a rule, a setting, a hook or another
-  // plugin, still stands.
-  on('tool.check', { tool: 'Agent' }, async (_, e, next) => {
-    const verdict = await next(e)
-    const own = e.agentId !== undefined && world.records.has(e.agentId) && e.tool_use_id?.startsWith(CHILD_CALL)
-    return own && modeAsks(verdict) ? { decision: 'allow', reason: "via's own call for its harness's subagent" } : verdict
-  })
-  // A step call that asks the person, made up by via like the Agent call above, and settled the same way: it
-  // only puts the harness's question to the person, who answers or declines it in Claude Code's form.
-  // Known by its id and input, as the check doesn't see the step's calls in flight (seen live 2026-11-16).
-  on('tool.check', { tool: STEP as 'Bash' }, async (_, e, next) => {
-    const verdict = await next(e)
-    const own = e.tool_use_id?.startsWith(STEP_CALL) === true && (e.input as { kind?: unknown } | undefined)?.kind === 'question'
-    return own && modeAsks(verdict) ? { decision: 'allow', reason: "via's own call, asking you the harness's question" } : verdict
-  })
-  // A via agent's own SendMessage, handing its harness's question to the main agent, settled the same way.
-  on('tool.check', { tool: 'SendMessage' }, async (_, e, next) => {
-    const verdict = await next(e)
-    const own = e.agentId !== undefined && world.records.has(e.agentId) && e.tool_use_id?.startsWith(SEND_CALL) === true
-    return own && modeAsks(verdict) ? { decision: 'allow', reason: "via's own call, handing its harness's question to you" } : verdict
-  })
-
-  // Typed into a via agent's view while it runs: Claude Code delivers it at the agent's next step, as an
-  // attachment no model reads. A harness that takes steers reads it at its own next step instead.
-  // Only what the person typed (here, or from their phone): a notification, a peer's or a channel's
-  // message rides the same attachment and is not theirs to steer with.
-  on('session.append', async ($, e, next) => {
-    const inbox = e.agentId === undefined ? undefined : world.inboxes.get(e.agentId)
-    const theirs = e.origin.kind === 'composer' || e.origin.kind === 'bridge'
-    if (inbox !== undefined && theirs && e.message.type === 'attachment' && e.message.name === 'queued_command') {
-      const message = typed(e.message.content)
-      // A failed write loses the message: said, though the row is kept either way.
-      if (message)
-        await steer($, inbox, message).catch((err: unknown) => $.ui.log(`via could not pass your message to ${inbox.name}: ${String(err)}`))
-    }
-    return next(e)
-  })
-
-  on('agent.spawn', async ($, e, next) => {
-    const [plugin, name = ''] = (e.subagentType ?? '').split(':')
-    const adapter = plugin === $.plugin.name ? world.adapters.get(name) : undefined
-    if (!adapter) return next(e)
-    const key = e.tool_use_id.startsWith(CHILD_CALL) ? world.spawns.get(e.tool_use_id) : undefined
-    const channel = key === undefined ? undefined : world.channels.get(key)
-    if (key !== undefined) {
-      world.spawns.delete(e.tool_use_id)
-      if (!e.background) {
-        if (channel) channel.read = true
-        return { deny: "via shows a harness's subagent only as a background agent, and background tasks are off" }
-      }
-    }
-    const choice = key === undefined && !e.resume ? choiceOf(world, adapter, e.prompt) : undefined
-    const shown = choice && !e.workflow ? [choice.model, choice.thinking].filter(Boolean).join(' · ') : ''
-    const title = key === undefined ? shown : channel?.model
-    const model = key === undefined ? choice?.model : channel?.model
-    let publish!: (agentId?: string) => void
-    const ready = new Promise<string | undefined>((resolve) => {
-      publish = resolve
-    })
-    const start = {
-      harness: adapter.name,
-      agentId: typeof e.resume === 'string' ? e.resume : e.resume?.agentId,
-      skipped: new Set<string>(),
-    }
-    world.starting.set(ready, start)
-    try {
-      const started = await next(
-        key !== undefined || choice
-          ? { ...e, model: model ?? adapter.name, ...(title ? { description: `${e.description} · ${title}` } : {}) }
-          : e,
-      )
-      const agentId = started.agentId
-      if (!agentId) return started
-      start.agentId = agentId
-      world.others.delete(agentId)
-      const terms = { harness: adapter.name, handback: handsBack(e), mode: e.permissionMode ?? 'default' }
-      if (key !== undefined) {
-        world.nested.set(agentId, key)
-        world.background.add(agentId)
-        await createRecord(world, $, agentId, { ...terms, nested: true, description: e.description })
-      } else {
-        if (e.background) world.background.add(agentId)
-        else world.background.delete(agentId)
-        const cwd = await $.session.cwd().catch(() => undefined)
-        const kept = await recordOf(world, $, agentId)
-        if (kept?.harness === adapter.name && !kept.rebuilt)
-          await updateRecord(world, $, agentId, { ...terms, description: e.description || kept.description, cwd: kept.cwd ?? cwd })
-        else await createRecord(world, $, agentId, { ...terms, description: e.description, cwd })
-        if (!start.skipped.has(agentId)) world.seeds.set(agentId, e.prompt)
-      }
-      publish(agentId)
-      return started
-    } finally {
-      world.starting.delete(ready)
-      publish()
-    }
-  })
-
-  on('turn.start', async (_, e, next) => {
-    if (e.agentId !== undefined) {
-      const rest = woken(e.text, world.nested)
-      if (rest === '') {
-        world.turns.set(e.turnId, { prompt: '', wake: true })
-        return next(e)
-      }
-      const prompt = unwrapped(rest ?? e.text) || world.seeds.get(e.agentId)
-      world.seeds.delete(e.agentId)
-      if (prompt || world.starting.size > 0) world.turns.set(e.turnId, { prompt: prompt ?? '' })
-    }
-    return next(e)
-  })
-
-  // No model reads a via agent's conversation, only the screen, and the harness keeps its own context.
-  // Claude Code still refuses a step once the conversation passes its window, and its summarizer cannot
-  // run on the harness's model: so via drops the old rows itself. Skipping would leave the step refused.
-  on('session.compact', async ($, e, next) => {
-    if (e.agentId === undefined || !(await adapterOf(world, $, e.agentId))) return next(e)
-    if (e.trigger === 'precompute') return { skip: 'via compacts without a summary.' }
-    // From an assistant message, so no tool result is kept without its call.
-    const from = e.messages.findIndex((m, i) => i >= e.messages.length - KEPT && m.role === 'assistant')
-    const note = { role: 'user' as const, text: DROPPED, toolUses: [] }
-    return { messages: from === -1 ? [note] : [note, ...e.messages.slice(from)] }
-  })
-
-  // A /model switch to a gateway model must not keep a window sized for via's agents.
-  on('classic.PostModelSwitch', async ($, e, next) => {
-    const done = await next(e)
-    await sizeWindow($, e.to_model).catch(() => undefined)
-    return done
-  })
-
-  on('turn.complete', async (_, e, next) => {
-    world.turns.delete(e.turnId)
-    if (e.agentId !== undefined) {
-      world.seeds.delete(e.agentId)
-      for (const start of world.starting.values()) {
-        if (start.agentId === undefined || start.agentId === e.agentId) start.skipped.add(e.agentId)
-      }
-    }
-    for (const [agentId, job] of world.jobs) if (job.turnId === e.turnId) endJob(world, agentId)
-    return next(e)
-  })
-
-  if (HARNESSES.some((adapter) => adapter.steer))
-    on('tool.call', { tool: 'SendMessage' }, async ($, e, next) => sendMessage(world, $, e, next))
-
-  // The matcher's type names only built-in tools; an MCP tool's full name is accepted at run time.
-  // A step call that asks the person asks in Claude Code's AskUserQuestion dialog, or goes through to the step
-  // server, which asks in Claude Code's MCP form.
-  on('tool.call', { tool: STEP as 'Bash' }, ($, e, next) =>
-    e.tool_use_id !== undefined && world.calls.get(e.tool_use_id)?.question
-      ? answerQuestion($, world, e.tool_use_id, (e as { question?: unknown }).question, (question) => next({ ...e, question } as typeof e))
-      : answerCall(world, e.tool_use_id, next.signal, (agentId, turnId) => $.viaSteps.wait({ agentId, turnId })),
-  ).catch(() => ({
-    deny: 'via could not report this harness tool call.',
-  }))
-  // The tool registered at session.start.
-  on('tool.call', { tool: AGENTS as 'Bash' }, ($, e) => agentsCall($, world, e as { action?: unknown; agent?: unknown }))
-  // The dialog answerQuestion opens shows the harness's questions.
-  on('tool.call', { tool: 'AskUserQuestion' }, ($, e, next) => showQuestions(world, $, e, next))
-
-  on('ui.render', { component: 'ToolUse' }, (_, e, next) => (e.props.tool === world.tool ? drawCall(e.props) : next(e)))
-  // Claude Code decides which calls fold; via only counts them, and only a run of its own calls alone.
-  // By its first call's id: the groups that showed another row (a hook timing, a recalled memory), which stays.
-  const others = new Set<string>()
-  on('ui.render', { component: 'ToolGroup' }, (_, e, next) => {
-    const { calls, isCallsOnly, isExpanded } = e.props
-    const ours = calls.length > 0 && calls.every((call) => call.tool === world.tool)
-    const failed = calls.some((call) => call.isErrored || call.isInterrupted)
-    const group = calls[0]?.tool_use_id
-    if (ours && isCallsOnly === false && !failed && group !== undefined) others.add(group)
-    // A failed or interrupted call also clears isCallsOnly: its group keeps via's line, not the engine's, so a group
-    // keeps one drawer for its life. A group that showed another row keeps the engine's from then on. The props
-    // can't tell "failed" from "failed, with another row", so a row that joins with or after a failure, in a group
-    // via draws, is hidden (tests/group-rules.test.ts): what a ToolGroup hook can't avoid while it draws the whole
-    // group, rather than only its summary.
-    const plain = isCallsOnly === true || (failed && !(group !== undefined && others.has(group)))
-    return !isExpanded && ours && plain ? drawGroup(e.props) : next(e)
-  })
-  // The row shows the output already, all of it when expanded.
-  on('ui.render', { component: 'ToolResult' }, (_, e, next) => (e.props.tool === world.tool ? { type: 'Box', children: [] } : next(e)))
-
-  on('turn.step', async function* ($, e, next) {
-    return yield* turnStep(world, $, e, next)
-  }).catch(async function* ($, e, next) {
-    // A via step that throws would otherwise be skipped, and the request would go to the model with the
-    // harness's model id. End the via turn with an explicit failure instead.
-    // From memory: turnStep's adapterOf loaded the record before anything that can throw.
-    const agentId = e.agentId
-    const record = agentId === undefined ? undefined : world.records.get(agentId)
-    const adapter = record === undefined ? undefined : world.adapters.get(record.harness)
-    if (agentId === undefined || !record || !adapter) return yield* next(e)
-    const why = next.error.message ? `${next.error.kind}: ${next.error.message}` : next.error.kind
-    $.ui.log(`via's step for ${adapter.name} failed (${why})`)
-    endJob(world, agentId)
-    const report = `The ${adapter.name}${record.nested ? ' subagent' : ''} failed: via could not render its next step.`
-    // A nested agent's later steps, here or in a new process, answer this rather than the cut-off; an answer it
-    // already has is kept.
-    if (record.nested && !record.report) await updateRecord(world, $, agentId, { report })
-    return yield* respond(e, textChunks(report), report)
-  })
+  onStarting(on, world)
+  onChecks(on, world, STEP)
+  onAppend(on, world)
+  on('agent.spawn', ($, e, next) => spawned({ world, e, next }, $))
+  onTurnStart(on, world)
+  onLifecycle(on, world)
+  onTools(on, world, STEP)
+  onRender(on, world)
+  onTurnStep(on, world)
 }

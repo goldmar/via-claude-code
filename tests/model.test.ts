@@ -1,10 +1,11 @@
 import type { AgentSpawnInput, SessionMessage } from 'claude-code'
 import { expect, mock, type TestBody, test } from 'claude-code/testing'
-import { agy } from '../hooks/adapters/agy'
-import { codex } from '../hooks/adapters/codex'
-import { opencode } from '../hooks/adapters/opencode'
-import { pi } from '../hooks/adapters/pi'
-import { helpOf } from '../hooks/prompt'
+import { agy } from '../hooks/harness/adapters/agy'
+import { codex } from '../hooks/harness/adapters/codex'
+import { muse } from '../hooks/harness/adapters/muse'
+import { opencode } from '../hooks/harness/adapters/opencode'
+import { pi } from '../hooks/harness/adapters/pi'
+import { helpOf } from '../hooks/harness/prompt'
 
 type On = Parameters<TestBody>[1]
 
@@ -103,6 +104,9 @@ test('each harness lists its models in its own order, model ids only', () => {
   expect(pi.catalogue.ids(table)).toEqual(['openrouter/cohere/north:free'])
   expect(agy.catalogue.ids('gemini-3.8-flash-high\tGemini 3.8 Flash (High)\n')).toEqual(['gemini-3.8-flash-high', ''])
   expect(opencode.catalogue.ids('opencode/beam-free\nopenrouter/x/y\n')).toEqual(['opencode/beam-free', 'openrouter/x/y', ''])
+  expect(muse.catalogue.ids('muse-ember-1.1\nmuse-spark-1.3\n')).toEqual(['muse-ember-1.1', 'muse-spark-1.3'])
+  expect(muse.catalogue.preferred?.pick('{"model":"muse-spark-1.3"}')).toBe('muse-spark-1.3')
+  expect(muse.catalogue.preferred?.pick('not json')).toBeUndefined()
 })
 
 const SOL = JSON.stringify({ models: [{ slug: 'gpt-6.1-sol', visibility: 'list', priority: 1 }] })
@@ -141,7 +145,6 @@ test("a description names the harness's first model from its last listing, and t
   const { described, stored, cwds } = codexOnPath(on, store, { exitCode: 0, stdout: SOL })
   await $.session.start({ cwd: '/', surface: null, isInteractive: false })
   await stored
-  // From home: in the project, opencode would load the project's plugins.
   expect(cwds).toEqual(['/home/u'])
   expect(described[0]).toContain('`model: gpt-6-luna`')
   expect(store.get('models.codex')).toEqual(['gpt-6.1-sol'])
@@ -171,36 +174,6 @@ test('the task shows the model and thinking the prompt asks for', async ($, on) 
   await $.agent.spawn({ ...SPAWN, prompt: 'model: openrouter/kimi\nthinking: high\n\ngo' })
   await $.agent.spawn({ ...SPAWN, prompt: 'go' })
   expect(shown).toEqual(['d · openrouter/kimi · high', 'd'])
-})
-
-function window(on: On, main: string, set?: string) {
-  const writes: (string | undefined)[] = []
-  mock.env(on, set === undefined ? {} : { CLAUDE_CODE_MAX_CONTEXT_TOKENS: set })
-  on('env.set', (_, e) => {
-    if (e.name === 'CLAUDE_CODE_MAX_CONTEXT_TOKENS') writes.push(e.value)
-    return { value: {} }
-  })
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.model', () => ({ value: main }))
-  return writes
-}
-
-test("with Claude on the main loop the session sizes harness models' window past any harness context", async ($, on) => {
-  const writes = window(on, 'claude-haiku-5-5')
-  await $.session.start({ cwd: '/', surface: null, isInteractive: false })
-  expect(writes).toEqual(['1000000000'])
-})
-
-test('a gateway model on the main loop is left alone', async ($, on) => {
-  const writes = window(on, 'gpt-6.1-sol')
-  await $.session.start({ cwd: '/', surface: null, isInteractive: false })
-  expect(writes).toEqual([])
-})
-
-test('a window the person set is left alone', async ($, on) => {
-  const writes = window(on, 'claude-haiku-5-5', '300000')
-  await $.session.start({ cwd: '/', surface: null, isInteractive: false })
-  expect(writes).toEqual([])
 })
 
 test(
@@ -240,41 +213,3 @@ test(
     expect(store.get('models.pi')).toEqual(['openrouter/deepseek/v4', 'openrouter/~anthropic/claude-fable-latest'])
   },
 )
-
-function switched(on: On, set: string | undefined) {
-  const writes: (string | undefined)[] = []
-  let value = set
-  on('env.get', (_, e) => ({ value: e.name === 'CLAUDE_CODE_MAX_CONTEXT_TOKENS' ? value : undefined }))
-  on('env.set', (_, e) => {
-    if (e.name === 'CLAUDE_CODE_MAX_CONTEXT_TOKENS') {
-      writes.push(e.value)
-      value = e.value
-    }
-    return { value: {} }
-  })
-  on('classic.PostModelSwitch', () => ({}))
-  return writes
-}
-const SWITCH = {
-  from_model: 'claude-haiku-5-5',
-  requested_model: null,
-  source: 'command',
-  context_tokens: 0,
-  prompt_cache_warm: false,
-  cache_ttl: '5m',
-  estimated_cache_write_usd: 0,
-  pricing: 'default',
-} as const
-
-test("a switch to a gateway model undoes via's window, and a switch back raises it again", async ($, on) => {
-  const writes = switched(on, '1000000000')
-  await $.classic.PostModelSwitch({ ...SWITCH, to_model: 'gpt-6.1-sol' })
-  await $.classic.PostModelSwitch({ ...SWITCH, to_model: 'claude-opus-5-5' })
-  expect(writes).toEqual([undefined, '1000000000'])
-})
-
-test('a switch leaves a window the person set', async ($, on) => {
-  const writes = switched(on, '300000')
-  await $.classic.PostModelSwitch({ ...SWITCH, to_model: 'gpt-6.1-sol' })
-  expect(writes).toEqual([])
-})

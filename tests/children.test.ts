@@ -1,13 +1,12 @@
 import type { TurnStepChunk, TurnStepResult } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
-import { relayEvents } from '../hooks/acp/events'
-import type { Norm } from '../hooks/acp/norm'
-import { answerCall, CHILD_CALL, type Job, type Mark, pump } from '../hooks/acp/steps'
-import { type Children, childRun, closeChildren, route, woken } from '../hooks/children'
-import { agentInfo, agentStore, NODE, run, STEP } from './helpers'
+import type { Norm } from '../hooks/harness/core/norm'
+import { relayEvents } from '../hooks/harness/core/relay-events'
+import { childRun } from '../hooks/nested/children'
+import { type Children, closeChildren, route, woken } from '../hooks/nested/core/children'
+import { answerCall, CHILD_CALL, type Mark, pump, startJob } from '../hooks/run/core/steps'
+import { agentInfo, agentStore, NODE, pinned, pluginData, run, STEP } from './helpers'
 
-// Captured 2026-10-28 from relay/relay.mjs over codex-acp 2.3.1-preview.8 (codex-cli 0.165.0, gpt-6-luna),
-// asked to spawn one subagent: the standard subagent_update flow of ACP's subagents RFD, trimmed.
 const ROOT = '01a18155-81d4-7ba0-8246-5cba1d8adb3b'
 const CHILD = `${ROOT}:subagent:01a18155-8b4f-7403-bb8f-f472976c48cd`
 const MODEL = {
@@ -20,20 +19,15 @@ const CAPTURED = [
   { sessionId: CHILD, update: { ...MODEL, sessionUpdate: 'config_option_update' } },
   { sessionId: ROOT, update: { sessionId: CHILD, state: { state: 'running' }, sessionUpdate: 'subagent_update' } },
   { sessionId: ROOT, update: { used: 21285, size: 258400, sessionUpdate: 'usage_update' } },
-  { sessionId: ROOT, update: { toolCallId: 'w', title: 'wait', kind: 'other', status: 'in_progress', sessionUpdate: 'tool_call' } },
+  { sessionId: ROOT, update: { toolCallId: 'w', title: 'wait', kind: 'other', status: 'in_progress', sessionUpdate: 'tool_call_update' } },
   {
     sessionId: CHILD,
-    update: { toolCallId: 'x', title: "List files in 'acp'", kind: 'read', status: 'in_progress', sessionUpdate: 'tool_call' },
+    update: { toolCallId: 'x', title: "List files in 'acp'", kind: 'read', status: 'in_progress', sessionUpdate: 'tool_call_update' },
   },
   {
     sessionId: CHILD,
-    update: {
-      toolCallId: 'x',
-      status: 'completed',
-      rawOutput: { exit_code: 0 },
-      _meta: { terminal_output_delta: { data: 'steps.ts\n' } },
-      sessionUpdate: 'tool_call_update',
-    },
+    update: { toolCallId: 'x', status: 'completed', rawOutput: { exit_code: 0 }, sessionUpdate: 'tool_call_update' },
+    _meta: { terminal_output_delta: { data: 'steps.ts\n' } },
   },
   { sessionId: CHILD, update: { used: 23763, size: 258400, sessionUpdate: 'usage_update' } },
   { sessionId: CHILD, update: { content: { text: 'steps.ts', type: 'text' }, messageId: 'm1', sessionUpdate: 'agent_message_chunk' } },
@@ -60,7 +54,6 @@ test("a subagent's session is parsed apart: its rows, model and message, never t
     { k: 'message' },
     { k: 'text', t: 'steps.ts' },
   ])
-  // The run's own: its wait row, its context, and only its own message as the answer.
   expect(norms.filter((n) => n.k === 'usage')).toEqual([{ k: 'usage', usage: { input: 21285, cacheRead: 0, cacheWrite: 0, output: 0 } }])
   expect(norms.filter((n) => n.k === 'text')).toEqual([{ k: 'text', t: 'It found steps.ts.' }])
 })
@@ -94,8 +87,6 @@ test('a refused or limit-stopped subagent says why, by the same mapping as the r
   expect(idle('end_turn')).toEqual([child])
 })
 
-// A parser past its first prompt, and the session_message updates of ACP's subagents RFD. A message is said once
-// its own session moves on: until then it may still grow, or its other view arrive.
 function messages() {
   const parse = relayEvents()
   parse(JSON.stringify(CAPTURED[0]))
@@ -106,7 +97,6 @@ function messages() {
     message: (sessionId: string, update: Record<string, unknown>) => send('session_message', sessionId, update),
     chunk: (sessionId: string, messageId: string, t: string) =>
       send('session_message_chunk', sessionId, { messageId, content: { type: 'text', text: t } }),
-    // Any other update, on the run's own session unless named; only what it says of messages. parse: any line.
     moved: Object.assign(
       (sessionId = ROOT) =>
         send('usage_update', sessionId, { used: 1, size: 10 }).filter((n) => n.k === 'told' || (n.k === 'of' && n.norm.k === 'told')),
@@ -131,7 +121,6 @@ test('a message to a subagent is said once the run moves on; with both its views
       content: text('As received'),
     }),
   ).toEqual([])
-  // The parent's session moving on says nothing yet: the child's view waits.
   expect(moved()).toEqual([])
   expect(moved(CHILD)).toEqual([toldChild('As received')])
   expect([...moved(), ...moved(CHILD)]).toEqual([])
@@ -139,13 +128,11 @@ test('a message to a subagent is said once the run moves on; with both its views
 
 test("a message's other view is never said again, however the two are linked and whichever came first", () => {
   const { message, moved } = messages()
-  // Outgoing first and said; the incoming view unlinked, then a link-only update on the outgoing one.
   message(ROOT, { messageId: 'out1', senderSessionId: ROOT, recipientSessionId: CHILD, content: text('Search acp.') })
   expect(moved()).toEqual([toldChild('Search acp.')])
   message(CHILD, { messageId: 'in1', recipientSessionId: CHILD, content: text('Search acp.') })
   message(ROOT, { messageId: 'out1', recipientMessageId: 'in1' })
   expect([...moved(), ...moved(CHILD)]).toEqual([])
-  // Incoming first and said, naming the outgoing view, which then comes unlinked.
   message(CHILD, { messageId: 'in2', senderSessionId: ROOT, senderMessageId: 'out2', recipientSessionId: CHILD, content: text('Go on.') })
   expect(moved(CHILD)).toEqual([toldChild('Go on.')])
   message(ROOT, { messageId: 'out2', senderSessionId: ROOT, recipientSessionId: CHILD, content: text('Go on.') })
@@ -154,15 +141,12 @@ test("a message's other view is never said again, however the two are linked and
 
 test("a message's later upserts and chunks are kept, as the RFD's patch rules say", () => {
   const { message, chunk, moved } = messages()
-  // Empty, then its content.
   message(ROOT, { messageId: 'out1', senderSessionId: ROOT, recipientSessionId: CHILD, content: [] })
   message(ROOT, { messageId: 'out1', content: text('Reply with the word KESTREL.') })
   expect(moved()).toEqual([toldChild('Reply with the word KESTREL.')])
-  // Its recipient named on a first, contentless upsert, and left out of the one with content.
   message(ROOT, { messageId: 'out2', senderSessionId: ROOT, recipientSessionId: CHILD })
   message(ROOT, { messageId: 'out2', content: text('Then OSPREY.') })
   expect(moved()).toEqual([toldChild('Then OSPREY.')])
-  // Streamed into the child's view, its participants after the chunks.
   chunk(CHILD, 'in3', 'Start by ')
   chunk(CHILD, 'in3', 'reproducing it.')
   message(CHILD, { messageId: 'in3', senderSessionId: ROOT, recipientSessionId: CHILD })
@@ -192,10 +176,11 @@ test("a permission request or a steer between a message's chunks cuts nothing; o
   chunk(CHILD, 'in1', 'Start by ')
   const ask = { relay: 'ask', id: 'p1', title: 'Run ls', kind: 'execute', options: [] }
   expect(parse(ask)).toEqual([])
-  // A steer codex-acp takes mid-turn is no prompt's end either.
   expect(parse({ relay: 'steered' })).toEqual([])
   chunk(CHILD, 'in1', 'reproducing it.')
-  expect(parse({ relay: 'prompt_done', stopReason: 'end_turn' })).toEqual([toldChild('Start by reproducing it.')])
+  expect(parse({ sessionId: ROOT, update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' } })).toEqual([
+    toldChild('Start by reproducing it.'),
+  ])
 })
 
 test('a message its sender has not yet addressed waits for its recipient, never said as one it received', () => {
@@ -220,8 +205,11 @@ test("a child's thinking and plan reach its view, but its context stays apart", 
   parse(JSON.stringify(CAPTURED[0]))
   parse(JSON.stringify(CAPTURED[1]))
   const updates = [
-    { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Checking the call sites.' } },
-    { sessionUpdate: 'plan', entries: [{ content: 'Read the code', status: 'in_progress', priority: 'medium' }] },
+    { sessionUpdate: 'agent_thought_chunk', messageId: 'th1', content: { type: 'text', text: 'Checking the call sites.' } },
+    {
+      sessionUpdate: 'plan_update',
+      plan: { type: 'items', planId: 'plan-1', entries: [{ content: 'Read the code', status: 'in_progress', priority: 'medium' }] },
+    },
     { sessionUpdate: 'usage_update', used: 40, size: 100 },
   ]
   expect(updates.flatMap((update) => parse(JSON.stringify({ sessionId: CHILD, update })))).toEqual([
@@ -238,19 +226,21 @@ test("a child's progress and step rows stream before its final message", async (
   send({ k: 'thinking', t: 'Checking the call sites.' })
   const plan: Norm = { k: 'plan', entries: [{ content: 'Read the code', status: 'in_progress' }] }
   send(plan)
-  send(plan) // Repeated plan snapshots do not add rows.
+  send(plan)
   send({ k: 'message' })
   send({ k: 'text', t: 'Reading the implementation.' })
   send({ k: 'call', id: 'read', kind: 'read', title: 'Read hooks/children.ts' })
   send({ k: 'called', id: 'read', output: 'source', failed: false })
-  const job: Job = {
-    turnId: 't1',
-    gen: childRun(w, 'n1', 'codex', { turnId: 't1', index: 0 }, new AbortController().signal, false, () => new Promise(() => {})),
-    held: [],
-    outputs: new Map(),
-    abort: new AbortController(),
-    count: 0,
-  }
+  const job = startJob('t1', () =>
+    childRun(w, {
+      agentId: 'n1',
+      name: 'codex',
+      e: { turnId: 't1', index: 0 },
+      signal: new AbortController().signal,
+      handback: false,
+      wait: () => new Promise(() => {}),
+    }),
+  )
   const steps = {
     ...w,
     tool: 'mcp__plugin_via_step__step',
@@ -262,22 +252,26 @@ test("a child's progress and step rows stream before its final message", async (
   const step = { turnId: 't1', index: 0, agentId: 'n1' }
   const signal = new AbortController().signal
   const wait = () => new Promise<void>(() => {})
-  const first = await drain(pump(steps, job, step, signal, wait))
+  const now = () => Promise.resolve(0)
+  const first = await drain(pump(steps, { job, e: step, signal, wait }))
   expect(first.out[0]).toEqual({ kind: 'thinking', index: 0, text: 'Checking the call sites.' })
   expect(first.result.toolUses[0]?.input).toEqual({ kind: 'plan', title: 'Plan' })
   const planCall = first.out.find((c) => c.kind === 'tool')
-  expect(await answerCall(steps, planCall?.kind === 'tool' ? planCall.id : undefined, signal, wait)).toEqual({ result: '◐ Read the code' })
-  const second = await drain(pump(steps, job, { ...step, index: 1 }, signal, wait))
+  expect(await answerCall(steps, { toolUseId: planCall?.kind === 'tool' ? planCall.id : undefined, signal, wait, now })).toEqual({
+    result: '◐ Read the code',
+  })
+  const second = await drain(pump(steps, { job, e: { ...step, index: 1 }, signal, wait }))
   expect(second.out[0]).toEqual({ kind: 'text', index: 0, text: 'Reading the implementation.' })
   expect(second.result.toolUses[0]?.input).toEqual({ kind: 'read', title: 'Read hooks/children.ts' })
   const readCall = second.out.find((c) => c.kind === 'tool')
-  expect(await answerCall(steps, readCall?.kind === 'tool' ? readCall.id : undefined, signal, wait)).toEqual({ result: 'source' })
-  // Still live throughout both steps. Only the next message and idle event finish the child.
+  expect(await answerCall(steps, { toolUseId: readCall?.kind === 'tool' ? readCall.id : undefined, signal, wait, now })).toEqual({
+    result: 'source',
+  })
   expect(w.channels.get('a1/c#1')?.ended).toBe(false)
   send({ k: 'message' })
   send({ k: 'text', t: 'The implementation is correct.' })
   route(w, 'a1', 'via:codex', { k: 'child', id: 'c', parent: 'root', state: 'idle' })
-  const final = await drain(pump(steps, job, { ...step, index: 2 }, signal, wait))
+  const final = await drain(pump(steps, { job, e: { ...step, index: 2 }, signal, wait }))
   expect(final.result.answer).toBe('The implementation is correct.\n\n— answered by codex subagent')
   expect(final.result.stopReason).toBe('end_turn')
 })
@@ -292,7 +286,14 @@ test("a child's consecutive messages have separate text blocks and only the last
   route(w, 'a1', 'via:codex', { k: 'child', id: 'c', parent: 'root', state: 'idle' })
   w.nested.set('n1', 'a1/c#1')
   const { out, result } = await drain(
-    childRun(w, 'n1', 'codex', { turnId: 't1', index: 0 }, new AbortController().signal, false, () => new Promise(() => {})),
+    childRun(w, {
+      agentId: 'n1',
+      name: 'codex',
+      e: { turnId: 't1', index: 0 },
+      signal: new AbortController().signal,
+      handback: false,
+      wait: () => new Promise(() => {}),
+    }),
   )
   expect(out.slice(0, 2)).toEqual([
     { kind: 'text', index: 0, text: 'Reading the code.' },
@@ -312,7 +313,6 @@ async function drain(gen: AsyncGenerator<TurnStepChunk | Mark, TurnStepResult>) 
 
 test("a subagent's first work spawns its nested agent once, and its nested agent shows its rows then its signed answer", async () => {
   const w = world()
-  // Its announcement and model are not work: it waits for a task to show as its prompt.
   expect(route(w, 'a1', 'via:codex', { k: 'child', id: 'c', parent: 'root', title: 'List acp' })).toEqual([])
   expect(route(w, 'a1', 'via:codex', of('c', { k: 'model', name: 'gpt-6-luna' }))).toEqual([])
   expect(route(w, 'a1', 'via:codex', of('c', { k: 'call', id: 'x', kind: 'read', title: 'List files' }))).toEqual([
@@ -323,22 +323,26 @@ test("a subagent's first work spawns its nested agent once, and its nested agent
   route(w, 'a1', 'via:codex', { k: 'child', id: 'c', parent: 'root', state: 'idle' })
   w.nested.set('n1', 'a1/c#1')
   const { out, result } = await drain(
-    childRun(w, 'n1', 'codex', { turnId: 't1', index: 0 }, new AbortController().signal, false, () => new Promise(() => {})),
+    childRun(w, {
+      agentId: 'n1',
+      name: 'codex',
+      e: { turnId: 't1', index: 0 },
+      signal: new AbortController().signal,
+      handback: false,
+      wait: () => new Promise(() => {}),
+    }),
   )
   expect(out.filter((c) => c.kind === 'call-start' || c.kind === 'call-end')).toEqual([
     { kind: 'call-start', id: 'x', input: { kind: 'read', title: 'List files' }, usage: null },
     { kind: 'call-end', id: 'x', output: 'steps.ts', failed: false },
   ])
   expect(result.answer).toBe('steps.ts\n\n— answered by codex subagent, gpt-6-luna')
-  // Seen live 2026-10-28: codex-acp clears the child's cancel capability after it goes idle. A patch
-  // is not a new child; only the parent's end lets the child go.
   expect(route(w, 'a1', 'via:codex', { k: 'child', id: 'c', parent: 'root' })).toEqual([])
   expect(route(w, 'a1', 'via:codex', of('c', { k: 'model', name: 'gpt-6-luna' }))).toEqual([])
   closeChildren(w, 'a1')
   expect(w.channels.size).toBe(0)
 })
 
-// A child that wrote part of a reply, then ended as the parse of its idle state says.
 async function endedWith(end: { failure?: string; cancelled?: boolean }) {
   const w = world()
   route(w, 'a1', 'via:codex', { k: 'child', id: 'c', parent: 'root', title: 'List acp' })
@@ -346,7 +350,14 @@ async function endedWith(end: { failure?: string; cancelled?: boolean }) {
   route(w, 'a1', 'via:codex', of('c', { k: 'text', t: 'steps.ts' }))
   route(w, 'a1', 'via:codex', { k: 'child', id: 'c', parent: 'root', state: 'idle', ...end })
   w.nested.set('n1', 'a1/c#1')
-  const gen = childRun(w, 'n1', 'codex', { turnId: 't1', index: 0 }, new AbortController().signal, false, () => new Promise(() => {}))
+  const gen = childRun(w, {
+    agentId: 'n1',
+    name: 'codex',
+    e: { turnId: 't1', index: 0 },
+    signal: new AbortController().signal,
+    handback: false,
+    wait: () => new Promise(() => {}),
+  })
   return (await drain(gen)).result.answer
 }
 
@@ -365,7 +376,6 @@ test('work after a subagent went idle is a new nested agent with the same title'
   route(w, 'a1', 'via:codex', { k: 'child', id: 'c', parent: 'root', title: 'List acp' })
   route(w, 'a1', 'via:codex', { k: 'child', id: 'c', parent: 'root', state: 'idle' })
   expect(route(w, 'a1', 'via:codex', { k: 'child', id: 'c', parent: 'root', state: 'running' })).toEqual([])
-  // Found by review: each assignment keeps its own queue, so two nested agents never split one.
   expect(route(w, 'a1', 'via:codex', of('c', { k: 'text', t: 'second' }))).toEqual([
     { kind: 'spawn', child: 'a1/c#2', type: 'via:codex', title: 'List acp' },
   ])
@@ -378,11 +388,17 @@ test("a subagent with no announcement (codex-acp 2.3.0's own form) still gets a 
   expect(route(w, 'a1', 'via:codex', of('c', { k: 'text', t: 'done' }))).toEqual([
     { kind: 'spawn', child: 'a1/c#1', type: 'via:codex', title: 'subagent' },
   ])
-  // The parent's run ends before the nested agent's first step: its queue waits for it.
   closeChildren(w, 'a1')
   w.nested.set('n1', 'a1/c#1')
   const { result } = await drain(
-    childRun(w, 'n1', 'codex', { turnId: 't1', index: 0 }, new AbortController().signal, true, () => new Promise(() => {})),
+    childRun(w, {
+      agentId: 'n1',
+      name: 'codex',
+      e: { turnId: 't1', index: 0 },
+      signal: new AbortController().signal,
+      handback: true,
+      wait: () => new Promise(() => {}),
+    }),
   )
   expect(result.toolUses[0]?.name).toBe('SubagentHandback')
   expect(JSON.stringify(result.toolUses[0]?.input)).toContain('done')
@@ -397,7 +413,14 @@ test("a subagent's own subagent is spawned by its nested agent, not the run's", 
   route(w, 'a1', 'via:codex', { k: 'child', id: 'c', parent: 'root', state: 'idle' })
   w.nested.set('n1', 'a1/c#1')
   const { out } = await drain(
-    childRun(w, 'n1', 'codex', { turnId: 't1', index: 0 }, new AbortController().signal, false, () => new Promise(() => {})),
+    childRun(w, {
+      agentId: 'n1',
+      name: 'codex',
+      e: { turnId: 't1', index: 0 },
+      signal: new AbortController().signal,
+      handback: false,
+      wait: () => new Promise(() => {}),
+    }),
   )
   expect(out.filter((c) => c.kind === 'spawn')).toEqual([
     { kind: 'spawn', child: 'a1/g#1', type: 'via:codex', title: 'inner', prompt: 'Search acp.' },
@@ -421,7 +444,6 @@ test("a subagent's own subagent given new work after its parent's nested agent e
   route(w, 'a1', 'via:codex', of('g', { k: 'told', t: 'Search acp.' }))
   route(w, 'a1', 'via:codex', { k: 'child', id: 'g', parent: 'c', state: 'idle' })
   route(w, 'a1', 'via:codex', { k: 'child', id: 'c', parent: 'root', state: 'idle' })
-  // Its nested agent has read its end: nothing reads its queue any more.
   const outer = w.channels.get('a1/c#1')
   if (outer) outer.read = true
   expect(route(w, 'a1', 'via:codex', of('g', { k: 'told', t: 'Search again.' }))).toEqual([
@@ -434,7 +456,7 @@ test('a spawn mark ends the step with an Agent call in the background, remembere
     yield { kind: 'spawn', child: 'a1/c#1', type: 'via:codex', title: 'List acp' }
     return { turnId: 't1', index: 0, answer: '', toolUses: [], stopReason: 'end_turn', usage: null }
   })()
-  const job: Job = { turnId: 't1', gen, held: [], outputs: new Map(), abort: new AbortController(), count: 0 }
+  const job = startJob('t1', () => gen)
   const w = {
     tool: 'mcp__plugin_via_step__step',
     jobs: new Map([['a1', job]]),
@@ -442,7 +464,12 @@ test('a spawn mark ends the step with an Agent call in the background, remembere
     spawns: new Map<string, string>(),
     handed: new Map(),
   }
-  const step = pump(w, job, { turnId: 't1', index: 0, agentId: 'a1' }, new AbortController().signal, () => new Promise(() => {}))
+  const step = pump(w, {
+    job,
+    e: { turnId: 't1', index: 0, agentId: 'a1' },
+    signal: new AbortController().signal,
+    wait: () => new Promise(() => {}),
+  })
   const chunks: TurnStepChunk[] = []
   let r = await step.next()
   while (!r.done) {
@@ -460,14 +487,11 @@ test('a spawn mark ends the step with an Agent call in the background, remembere
 
 test("a nested agent's end or message to its via parent is a wake, and a prompt beside one still runs", () => {
   const nested = new Map([['n1', { key: 'a1/c#1' }]])
-  // Captured 2026-10-28, trimmed: the notification of a nested agent's end, framed as Claude Code frames it.
   const ended = `[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event, NOT a message from the user.\nDo NOT interpret this as user acknowledgement, confirmation, or response to any pending question.\nNo human input has been received since the last genuine user message in this conversation.\n\n<task-notification>\n<tool-use-id>${CHILD_CALL}t1_1</tool-use-id>\n<status>completed</status>\n</task-notification>`
   expect(woken(ended, nested)).toBe('')
-  // Sent as the nested agent after its handback, it woke the parent for a second run.
   const note =
     'Another Claude session sent a message while you were working:\n<agent-message from="n1">\n  Note: The server-side auto mode classifier was unavailable.\n</agent-message>\n\nThat "other Claude session" is an agent working inside this same session.'
   expect(woken(note, nested)).toBe('')
-  // Found by review: a real prompt batched with a wake is the turn's prompt, not swallowed.
   expect(woken(`${ended}\n\nReview the error handling in src/api.`, nested)).toBe('Review the error handling in src/api.')
   expect(woken('<agent-message from="someone-else">hi</agent-message>', nested)).toBeUndefined()
   expect(woken('<agent-message from="n1" summary="done">ok</agent-message>', nested)).toBe('')
@@ -482,6 +506,8 @@ test('a child answers during a parent tool, whose continuation still delivers it
   on('session.messages', () => ({ value: [] }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('fs.stat', () => ({ value: { kind: 'file', size: 1, mtimeMs: 0, isLink: false } }))
+  pinned(on)
+  pluginData(on)
   on('fs.write', () => ({ value: undefined }))
   on('process.run', () => ({ value: NODE }))
   on('agent.spawn', (_, e) => ({ agentId: 'n1', model: e.model ?? 'codex' }))
@@ -499,7 +525,7 @@ test('a child answers during a parent tool, whose continuation still delivers it
       text: line([
         {
           sessionId: ROOT,
-          update: { toolCallId: 'parallel', title: 'parallel', kind: 'execute', status: 'in_progress', sessionUpdate: 'tool_call' },
+          update: { toolCallId: 'parallel', title: 'parallel', kind: 'execute', status: 'in_progress', sessionUpdate: 'tool_call_update' },
         },
         ...CAPTURED.slice(2, 5),
         CAPTURED[10],
@@ -512,21 +538,13 @@ test('a child answers during a parent tool, whose continuation still delivers it
       text: line([
         {
           sessionId: ROOT,
-          update: {
-            toolCallId: 'parallel',
-            status: 'completed',
-            sessionUpdate: 'tool_call_update',
-            _meta: { terminal_output_delta: { data: 'parallel output' } },
-          },
+          update: { toolCallId: 'parallel', status: 'completed', sessionUpdate: 'tool_call_update' },
+          _meta: { terminal_output_delta: { data: 'parallel output' } },
         },
         {
           sessionId: ROOT,
-          update: {
-            toolCallId: 'w',
-            status: 'completed',
-            sessionUpdate: 'tool_call_update',
-            _meta: { terminal_output_delta: { data: 'parent output' } },
-          },
+          update: { toolCallId: 'w', status: 'completed', sessionUpdate: 'tool_call_update' },
+          _meta: { terminal_output_delta: { data: 'parent output' } },
         },
         CAPTURED[13],
       ]),
@@ -587,7 +605,6 @@ test('a child answers during a parent tool, whose continuation still delivers it
   expect(before).toBe(true)
   expect(answer).toBe('steps.ts\n\n— answered by codex subagent, gpt-6-luna')
   expect(continued).toEqual({ result: 'parent output' })
-  // An earlier parallel call was held before the spawn: it did not delay the child or lose output.
   const parallel = await run($, { ...step, index: 3 })
   const parallelTool = parallel.chunks.find((chunk) => chunk.kind === 'tool')
   expect(
@@ -600,4 +617,102 @@ test('a child answers during a parent tool, whose continuation still delivers it
   expect(last.result.toolUses).toEqual([])
   expect(last.result.answer).toContain('It found steps.ts.')
   expect(requests).toBe(1)
+})
+
+test('a handed question moved up behind a spawn answerCall took is shown at its place, before what the harness said after it', async ($, on) => {
+  const clock = mock.clock(on)
+  agentStore(on, { a1: { harness: 'codex' } })
+  mock.env(on, { HOME: '/home/u' })
+  on('agent.list', () => ({ value: [agentInfo({ id: 'a1', description: 'parent', type: 'via:codex' })] }))
+  on('session.messages', () => ({ value: [] }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 1, mtimeMs: 0, isLink: false } }))
+  pinned(on)
+  pluginData(on)
+  on('fs.write', () => ({ value: undefined }))
+  on('process.run', () => ({ value: NODE }))
+  on('agent.spawn', (_, e) => ({ agentId: 'a1', model: e.model ?? 'codex' }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  const opener = () => {
+    let open!: () => void
+    const opened = new Promise<void>((resolve) => {
+      open = resolve
+    })
+    return { open, opened }
+  }
+  const [called, spawned, ended] = [opener(), opener(), opener()]
+  const form = (id: string) => ({
+    relay: 'question',
+    id,
+    mode: 'form',
+    message: `Which target for ${id}?`,
+    requestedSchema: { type: 'object', properties: { target: { type: 'string', enum: ['staging', 'production'] } } },
+  })
+  const said = (text: string, messageId: string) => ({
+    sessionId: ROOT,
+    update: { content: { text, type: 'text' }, messageId, sessionUpdate: 'agent_message_chunk' },
+  })
+  const line = (events: unknown[]) => `${events.map((event) => JSON.stringify(event)).join('\n')}\n`
+  on('process.spawn', async function* (_, _e, next) {
+    yield { stream: 'stdout', text: line([CAPTURED[0], CAPTURED[1], form('q1'), form('q2')]) }
+    await called.opened
+    yield { stream: 'stdout', text: line([CAPTURED[6]]) }
+    await spawned.opened
+    yield { stream: 'stdout', text: line([said('<T1>', 'm1'), ...CAPTURED.slice(2, 5), CAPTURED[10]]) }
+    await ended.opened
+    yield { stream: 'stdout', text: line([said('<T2>', 'm2'), CAPTURED[12]]) }
+    await new Promise<void>((resolve) => {
+      if (next.signal.aborted) resolve()
+      next.signal.addEventListener('abort', () => resolve(), { once: true })
+    })
+    return { value: { code: null, signal: 'SIGTERM' } }
+  })
+  await $.session.start({ cwd: '/', surface: null, isInteractive: false })
+  await $.agent.spawn({
+    tool_use_id: 'toolu_spawn',
+    subagentType: 'via:codex',
+    prompt: 'go',
+    description: 'd',
+    provider: { plugin: 'engine', tier: 'core' },
+    parentModel: 'haiku',
+    background: true,
+    fork: false,
+  })
+  await $.turn.start({ turnId: 'parent', text: 'go', agentId: 'a1' })
+  let index = 0
+  const step = async () => {
+    const done = await run($, { ...STEP, turnId: 'parent', index })
+    index += 1
+    return done
+  }
+  const answer = (chunks: TurnStepChunk[]) => {
+    const tool = chunks.find((c) => c.kind === 'tool')
+    const input = chunks.find((c) => c.kind === 'input')
+    if (tool?.kind !== 'tool' || tool.name !== 'mcp__plugin_via_step__step') throw new Error('the step shows no call of the step tool')
+    const args = input?.kind === 'input' ? (JSON.parse(input.json) as Record<string, unknown>) : {}
+    return $.tool.call({ tool: tool.name, tool_use_id: tool.id, ...args } as never) as Promise<{ result?: unknown }>
+  }
+  const tools = (chunks: TurnStepChunk[]) => chunks.flatMap((c) => (c.kind === 'tool' ? [c.name] : []))
+  expect((await answer((await step()).chunks)).result).toMatch(/^Handed to the main agent:/)
+  expect(tools((await step()).chunks)).toEqual(['SendMessage'])
+  expect((await answer((await step()).chunks)).result).toMatch(/^Handed to the main agent, after the question it was already asked/)
+  called.open()
+  const x = answer((await step()).chunks)
+  await clock.settle()
+  spawned.open()
+  expect((await x).result).toBe('The harness tool is still running; showing its subagent now.')
+  const reply = await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'staging', tool_use_id: 'm1' })
+  expect(reply.result).toMatchObject({ success: true })
+  expect(tools((await step()).chunks)).toEqual(['Agent'])
+  const waiting = await step()
+  expect(waiting.result.toolUses[0]?.input).toEqual({ kind: 'wait', title: 'Waiting for wait' })
+  const rest = answer(waiting.chunks)
+  await clock.settle()
+  ended.open()
+  await rest
+  const { chunks } = await step()
+  const text = chunks.map((c) => (c.kind === 'text' ? c.text : '')).join('')
+  expect(text, 'what the harness said before the spawn is shown').toContain('<T1>')
+  expect(tools(chunks), 'the handed question comes next, in the same step').toEqual(['SendMessage'])
+  expect(text, 'what the harness said after the question moved up waits for the next step').not.toContain('<T2>')
 })

@@ -1,13 +1,11 @@
 import type { AgentInfo, SessionMessage, TurnStepChunk } from 'claude-code'
 import { expect, mock, type TestBody } from 'claude-code/testing'
-import type { AgentRecord } from '../hooks/record'
+import type { AgentRecord } from '../hooks/agents/record'
 import type { World } from '../hooks/world'
 
 type TestDollar = Parameters<TestBody>[0]
 type TestOn = Parameters<TestBody>[1]
 
-// An agent as agent.list lists it, running: its other fields as Claude Code fills them for a new one. Built
-// apart, then returned: Claude Code 2.1.326 requires these fields, and 2.1.325 (CI's) has none of them.
 export const agentInfo = (agent: Pick<AgentInfo, 'id' | 'description' | 'type'>): AgentInfo => {
   const info = {
     status: 'running' as const,
@@ -37,12 +35,20 @@ export const STUB = {
 export type Spawn = { argv: string[]; input: string | undefined; env?: Record<string, string> }
 export type Write = { path: string; text: string }
 const AGENT = agentInfo({ id: 'a1', description: 'x', type: 'via:pi' })
+export const PI_SESSION = 'pi-a1'
+const chunk = (text: string) => ({
+  sessionId: PI_SESSION,
+  update: { content: { type: 'text', text }, messageId: 'msg_1', sessionUpdate: 'agent_message_chunk' },
+})
 const EVENTS = [
-  { type: 'message_start', message: { role: 'assistant', provider: 'openrouter', model: 'kimi' } },
-  { type: 'tool_execution_start', toolName: 'bash', args: { command: 'ls' } },
-  { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'all ' } },
-  { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'done' } },
-  { type: 'message_end', message: { role: 'assistant', usage: { input: 3, output: 4, cacheRead: 1, cacheWrite: 2 } } },
+  { relay: 'session', sessionId: PI_SESSION, cwd: '/repo' },
+  { relay: 'model', name: 'openrouter/kimi' },
+  { relay: 'steered' },
+  chunk('all '),
+  chunk('done'),
+  { sessionId: PI_SESSION, update: { sessionUpdate: 'usage_update', used: 3, size: 200_000 } },
+  { sessionId: PI_SESSION, update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn', usage: { outputTokens: 4 } } },
+  { relay: 'done', stopReason: 'end_turn' },
 ]
 
 export async function run($: TestDollar, step: typeof STEP = STEP) {
@@ -55,8 +61,6 @@ export async function run($: TestDollar, step: typeof STEP = STEP) {
   }
 }
 
-// Runs a turn to its end as the engine would: each step that ends with a call to via's tool gets the
-// call answered through tool.call, then the next step. calls: what each answer said.
 export async function runTurn($: TestDollar, step: typeof STEP = STEP) {
   const chunks: TurnStepChunk[] = []
   const calls: unknown[] = []
@@ -72,9 +76,29 @@ export async function runTurn($: TestDollar, step: typeof STEP = STEP) {
   }
 }
 
-export function expectPiSpawn(spawn: Spawn | undefined, root: string, extra: string[] = []) {
-  expect(spawn?.argv).toEqual(['pi', '-p', '--mode', 'json', '--session-id', 'pi-a1', '-e', `${root}/pi-extension/inbox.ts`, ...extra])
-  expect(spawn?.env).toEqual({ PI_INBOX: '/home/u/.claude/via/inbox/pi-a1.jsonl' })
+export type PiChoice = { readonly model?: string; readonly thinking?: string; readonly tools?: string; readonly session?: string }
+const PI_READ_TOOLS = new Set(['read', 'grep', 'find', 'ls'])
+
+export function expectPiSpawn(spawn: Spawn | undefined, root: string, choice: PiChoice = {}) {
+  const readOnly = choice.tools ? choice.tools.split(',').every((tool) => PI_READ_TOOLS.has(tool.trim())) : false
+  expect(spawn?.argv).toEqual(['node', `${root}/relay/relay.mjs`, '--', 'node', PI_ENTRY])
+  expect(spawn?.env).toEqual({
+    RELAY_POLICY: readOnly ? 'deny' : 'ask',
+    RELAY_INBOX: `${DATA}/inbox/pi-a1.jsonl`,
+    RELAY_STEER: 'steering',
+    RELAY_FILES: `${DATA}/files/pi-a1`,
+    PI_SKIP_VERSION_CHECK: '1',
+    ...(choice.session ? { RELAY_SESSION: choice.session } : {}),
+    ...(choice.model ? { RELAY_MODEL: choice.model } : {}),
+    ...(choice.thinking ? { RELAY_CONFIG: JSON.stringify({ thought_level: choice.thinking }) } : {}),
+    ...(choice.tools
+      ? {
+          PI_ACP_PI_COMMAND: `${root}/relay/pi-tools.sh`,
+          VIA_PI_TOOLS: choice.tools,
+          ...(readOnly ? { VIA_PI_NA: '1' } : {}),
+        }
+      : {}),
+  })
 }
 
 export const ENV = { TMPDIR: '/tmp', HOME: '/home/u' }
@@ -89,15 +113,42 @@ export function bottom(on: TestOn, writes?: Write[] | 'reject', env: Record<stri
   })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e, next) => next(e))
-  node(on, version)
-  // The record a1's spawn left: an agent with none would run read-only, its mode unknown.
+  node(on, version, env.HOME || env.USERPROFILE ? DATA : null)
   return agentStore(on, { a1: { harness: 'pi' } })
 }
 
-// Every harness checks Node first, for the step server: a current one, and anything else run passes on.
-export const NODE = { exitCode: 0, stdout: '26.12.1\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
-export function node(on: TestOn, version = NODE.stdout) {
+export const NODE = { exitCode: 0, stdout: '26.12.1 strip\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
+export function node(on: TestOn, version = NODE.stdout, data: string | null = DATA) {
   on('process.run', (_, e, next) => (e.argv[0] === 'node' ? { value: { ...NODE, stdout: version } } : next(e)))
+  on('fs.stat', (_, e, next) =>
+    e.path === PI_ENTRY || e.path === PI_MARK ? { value: { kind: 'file', size: 1, mtimeMs: 0, isLink: false } } : next(e),
+  )
+  pinned(on)
+  pluginData(on, data)
+}
+
+export const DATA = '/home/u/.claude/plugins/data/via-inline'
+export const PI_PIN = '0.0.36'
+export const PI_INSTALL = `${DATA}/acp/pi-acp-${PI_PIN}`
+export const PI_ENTRY = `${PI_INSTALL}/node_modules/pi-acp/dist/index.js`
+export const PI_MARK = `${PI_INSTALL}/installed`
+export function pluginData(on: TestOn, data: string | null = DATA) {
+  on('process.hookEnv', () => {
+    if (data === null) throw new Error('no plugin data folder')
+    return { value: { CLAUDE_PLUGIN_DATA: data } }
+  })
+}
+
+export const PINNED = JSON.stringify({ packages: { 'node_modules/@agentclientprotocol/codex-acp': { version: '9.4.2' } } })
+export const PI_PINNED = JSON.stringify({ packages: { 'node_modules/pi-acp': { version: PI_PIN } } })
+export function pinned(on: TestOn) {
+  on('fs.read', (_, e, next) =>
+    e.path.endsWith('/relay/codex-acp/package-lock.json')
+      ? { value: PINNED }
+      : e.path.endsWith('/relay/pi-acp/package-lock.json')
+        ? { value: PI_PINNED }
+        : next(e),
+  )
 }
 
 export function arrange(
@@ -126,8 +177,10 @@ export const split = (text: string) => [
 export const lines = `${EVENTS.map((e) => JSON.stringify(e)).join('\n')}\n`
 
 const HALF = [
-  { type: 'message_start', message: { role: 'assistant', provider: 'openrouter', model: 'kimi' } },
-  { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'half an answer' } },
+  { relay: 'session', sessionId: PI_SESSION },
+  { relay: 'model', name: 'openrouter/kimi' },
+  { relay: 'steered' },
+  chunk('half an answer'),
 ]
 
 export function hang(on: TestOn, spawns: Spawn[], writes?: Write[], env: Record<string, string> = ENV, events: unknown[] = HALF) {
@@ -162,7 +215,6 @@ export function hold(on: TestOn, spawns: Spawn[], writes: Write[], before: unkno
   return { release }
 }
 
-// A World for a test that drives via's functions without the engine: what a fresh register makes.
 export function testWorld(given: Partial<World> = {}): World {
   return {
     adapters: new Map(),
@@ -171,7 +223,6 @@ export function testWorld(given: Partial<World> = {}): World {
     timeoutMinutes: 30,
     turns: new Map(),
     seeds: new Map(),
-    starting: new Map(),
     records: new Map(),
     installs: new Map(),
     others: new Set(),
@@ -192,13 +243,10 @@ export function testWorld(given: Partial<World> = {}): World {
   }
 }
 
-// Agent records as the store holds them, for a test that starts where another process left off. Writes
-// to the store are kept in `written`, by key.
 export function agentStore(on: TestOn, records: Record<string, Partial<AgentRecord> & { harness: string }> = {}) {
   const held = new Map<string, unknown>(
     Object.entries(records).map(([id, record]) => [`agent:${id}`, { handback: false, mode: 'default', ...record }]),
   )
-  // Only via's agent keys: a model list or anything else goes on to the test's own hooks, or none.
   const ours = (key: string) => key.startsWith('agent')
   on('store.get', (_, e, next) => (ours(e.key) ? { value: held.get(e.key) } : next(e)))
   on('store.set', (_, e, next) => {
@@ -213,10 +261,20 @@ export function agentStore(on: TestOn, records: Record<string, Partial<AgentReco
   })
   return {
     record: (id: string) => held.get(`agent:${id}`) as AgentRecord | undefined,
-    // What another process, or the spawn, left for this agent.
     seed: (id: string, record: Partial<AgentRecord>) => {
       held.set(`agent:${id}`, { handback: false, mode: 'default', harness: 'pi', ...(held.get(`agent:${id}`) as object), ...record })
     },
     held,
   }
 }
+
+export const idle = (sessionId: string, stopReason = 'end_turn', usage?: Record<string, number>) => ({
+  sessionId,
+  update: { sessionUpdate: 'state_update', state: 'idle', stopReason, ...(usage ? { usage } : {}) },
+})
+
+export const diffContent = (path: string, oldText: string | null, newText: string) => ({
+  type: 'diff',
+  changes: [{ operation: oldText === null ? 'add' : 'modify', path, fileType: 'text' }],
+  _meta: { 'via/v1Diff': { oldText, newText } },
+})

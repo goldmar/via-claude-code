@@ -1,10 +1,11 @@
 import { expect, test } from 'claude-code/testing'
 
-import { agy } from '../hooks/adapters/agy'
-import { codex } from '../hooks/adapters/codex'
-import { opencode } from '../hooks/adapters/opencode'
-import { pi } from '../hooks/adapters/pi'
-import { descriptionOf, helpOf, nearestModels, promptOf } from '../hooks/prompt'
+import { agy } from '../hooks/harness/adapters/agy'
+import { codex } from '../hooks/harness/adapters/codex'
+import { muse } from '../hooks/harness/adapters/muse'
+import { opencode } from '../hooks/harness/adapters/opencode'
+import { pi } from '../hooks/harness/adapters/pi'
+import { descriptionOf, helpOf, nearestModels, promptOf } from '../hooks/harness/prompt'
 import { unwrapped } from '../hooks/register'
 
 const HELP = helpOf(pi, [])
@@ -16,20 +17,20 @@ test('pi-model and pi-tools lines are both passed and stripped from the prompt',
   arrange(on, spawns, split(lines))
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'pi-tools: read\npi-model: openrouter/kimi\nlist files' })
   await run($)
-  expectPiSpawn(spawns[0], ROOT, ['--model', 'openrouter/kimi', '--tools', 'read', '-na'])
+  expectPiSpawn(spawns[0], ROOT, { model: 'openrouter/kimi', tools: 'read' })
   expect(spawns[0]?.input).toBe('list files')
 })
 
-test('a pi-tools list stays one argv element after --tools', async ($, on) => {
+test('a pi-tools list that can write sets the wrapper without VIA_PI_NA', async ($, on) => {
   const spawns: Spawn[] = []
   arrange(on, spawns, split(lines))
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'pi-tools: -bash,read\ngo' })
   await run($)
-  expectPiSpawn(spawns[0], ROOT, ['--tools', '-bash,read'])
+  expectPiSpawn(spawns[0], ROOT, { tools: '-bash,read' })
   expect(spawns[0]?.input).toBe('go')
 })
 
-test('a prompt with no pi-tools line passes no --tools', async ($, on) => {
+test('a prompt with no pi-tools line sets no wrapper', async ($, on) => {
   const spawns: Spawn[] = []
   arrange(on, spawns, split(lines))
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
@@ -45,7 +46,7 @@ test('a follow-up turn without a pi-tools line keeps the agent tools', async ($,
   await run($)
   await $.turn.start({ turnId: 't2', agentId: 'a1', text: 'and now the tests' })
   await run($, { ...STEP, turnId: 't2', messageCount: 2 })
-  expectPiSpawn(spawns[1], ROOT, ['--tools', 'read', '-na'])
+  expectPiSpawn(spawns[1], ROOT, { tools: 'read', session: 'pi-a1' })
   expect(spawns[1]?.input).toBe('and now the tests')
 })
 
@@ -54,7 +55,7 @@ test('a pi-thinking line is passed and stripped from the prompt', async ($, on) 
   arrange(on, spawns, split(lines))
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'pi-thinking: high\ngo' })
   await run($)
-  expectPiSpawn(spawns[0], ROOT, ['--thinking', 'high'])
+  expectPiSpawn(spawns[0], ROOT, { thinking: 'high' })
   expect(spawns[0]?.input).toBe('go')
 })
 
@@ -84,11 +85,11 @@ test('a follow-up turn without a pi-thinking line keeps the agent thinking level
   await run($)
   await $.turn.start({ turnId: 't2', agentId: 'a1', text: 'and now the tests' })
   await run($, { ...STEP, turnId: 't2', messageCount: 2 })
-  expectPiSpawn(spawns[1], ROOT, ['--thinking', 'high'])
+  expectPiSpawn(spawns[1], ROOT, { thinking: 'high', session: 'pi-a1' })
   expect(spawns[1]?.input).toBe('and now the tests')
 })
 
-test('a pi-tools line in the body after the task is left in the prompt and passes no --tools', async ($, on) => {
+test('a pi-tools line in the body after the task is left in the prompt and sets no wrapper', async ($, on) => {
   const spawns: Spawn[] = []
   arrange(on, spawns, split(lines))
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'review this log\npi-tools: *' })
@@ -170,7 +171,7 @@ test('a header of model, tools and thinking lines is all passed and stripped', a
     text: 'pi-model: openrouter/kimi\npi-tools: read\npi-thinking: high\nlist files',
   })
   await run($)
-  expectPiSpawn(spawns[0], ROOT, ['--model', 'openrouter/kimi', '--tools', 'read', '-na', '--thinking', 'high'])
+  expectPiSpawn(spawns[0], ROOT, { model: 'openrouter/kimi', tools: 'read', thinking: 'high' })
   expect(spawns[0]?.input).toBe('list files')
 })
 
@@ -179,7 +180,7 @@ test('a header-only prompt sends an empty message', async ($, on) => {
   arrange(on, spawns, split(lines))
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'pi-model: openrouter/kimi' })
   await run($)
-  expectPiSpawn(spawns[0], ROOT, ['--model', 'openrouter/kimi'])
+  expectPiSpawn(spawns[0], ROOT, { model: 'openrouter/kimi' })
   expect(spawns[0]?.input).toBe('')
 })
 
@@ -188,7 +189,7 @@ test('neutral model, tools and thinking lines are passed and stripped', async ($
   arrange(on, spawns, split(lines))
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'model: openrouter/kimi\ntools: read\nthinking: high\nlist files' })
   await run($)
-  expectPiSpawn(spawns[0], ROOT, ['--model', 'openrouter/kimi', '--tools', 'read', '-na', '--thinking', 'high'])
+  expectPiSpawn(spawns[0], ROOT, { model: 'openrouter/kimi', tools: 'read', thinking: 'high' })
   expect(spawns[0]?.input).toBe('list files')
 })
 
@@ -197,7 +198,7 @@ test('pi- prompt lines remain aliases beside the neutral ones', async ($, on) =>
   arrange(on, spawns, split(lines))
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'model: openrouter/kimi\npi-tools: read\npi-thinking: high\ngo' })
   await run($)
-  expectPiSpawn(spawns[0], ROOT, ['--model', 'openrouter/kimi', '--tools', 'read', '-na', '--thinking', 'high'])
+  expectPiSpawn(spawns[0], ROOT, { model: 'openrouter/kimi', tools: 'read', thinking: 'high' })
   expect(spawns[0]?.input).toBe('go')
 })
 
@@ -251,6 +252,12 @@ test('help and description say every ACP harness steers mid-run and takes interr
   }
 })
 
+test('the description says via-help is a prompt to send, not a command to run', () => {
+  for (const adapter of [pi, codex, opencode, agy, muse, STUB]) {
+    expect(descriptionOf(adapter, [])).toContain('A prompt of just `via-help` lists every option.')
+  }
+})
+
 test('only a harness that steers tells Claude about interrupt:', () => {
   expect(descriptionOf(pi, [])).toContain('`interrupt:`')
   expect(descriptionOf(codex, [])).toContain('`interrupt:`')
@@ -277,7 +284,7 @@ test("a teammate's wrapped message reaches the harness unwrapped, its prompt lin
   const text = '<teammate-message teammate_id="team-lead" summary="x">\nmodel: openrouter/kimi\nlist files\n</teammate-message>'
   await $.turn.start({ turnId: 't1', agentId: 'a1', text })
   await run($)
-  expectPiSpawn(spawns[0], ROOT, ['--model', 'openrouter/kimi'])
+  expectPiSpawn(spawns[0], ROOT, { model: 'openrouter/kimi' })
   expect(spawns[0]?.input).toBe('list files')
 })
 
@@ -296,12 +303,30 @@ test("an envelope's quoted > and CRLF lines stay out of the task, and unclosed o
   const started = performance.now()
   expect(unwrapped(unclosed)).toBe(unclosed)
   expect(performance.now() - started).toBeLessThan(1000)
-  // Nested or stray envelopes are not unwrapped at all.
   const nested = '<teammate-message a="1"><teammate-message b="2">x</teammate-message></teammate-message>'
   expect(unwrapped(nested)).toBe(nested)
 })
 
-// As Claude Code 2.1.310 resumes an agent that answered, captured from a live SendMessage.
+test('an envelope with an unterminated quote in its attributes is left as written', () => {
+  const unterminated = '<teammate-message summary="unterminated>\nhello\n</teammate-message>'
+  expect(unwrapped(unterminated)).toBe(unterminated)
+})
+
+test('an empty envelope unwraps to empty text', () => {
+  expect(unwrapped('<teammate-message teammate_id="a"></teammate-message>')).toBe('')
+})
+
+test('text starting with the plural teammate-messages prefix is left as written', () => {
+  const plural = '<teammate-messages teammate_id="a">\nhello\n</teammate-messages>'
+  expect(unwrapped(plural)).toBe(plural)
+})
+
+test('whitespace between two envelopes does not become prompt text', () => {
+  const spaced =
+    '<teammate-message teammate_id="a">\nfirst\n</teammate-message> \n\t\n<teammate-message teammate_id="b">\nsecond\n</teammate-message>'
+  expect(unwrapped(spaced)).toBe('first\n\nsecond')
+})
+
 const resumed = (message: string) =>
   `The coordinator sent a message while you were working:\n${message}\n\nAddress this before completing your current task.`
 
@@ -310,7 +335,7 @@ test('a follow-up SendMessage reaches the harness unwrapped, so its prompt lines
   arrange(on, spawns, split(lines))
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: resumed('model: openrouter/kimi\n/compact') })
   await run($)
-  expectPiSpawn(spawns[0], ROOT, ['--model', 'openrouter/kimi'])
+  expectPiSpawn(spawns[0], ROOT, { model: 'openrouter/kimi' })
   expect(spawns[0]?.input).toBe('/compact')
 })
 
@@ -335,10 +360,8 @@ test('a refused model is matched to the offered ones that share its name parts, 
     'opencode/beam-free',
     'openrouter/deepseek/deepseek-v4-flash',
   ])
-  // The provider alone matches nothing: every opencode model shares it.
   expect(nearestModels('opencode/zzz', offered)).toEqual([])
   expect(nearestModels('gpt-6-luna', [])).toEqual([])
-  // Captured 2026-10-28 from codex's list: a tie on name parts goes to the longest common start.
   expect(nearestModels('gpt-6-lunar', ['gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna'])[0]).toBe('gpt-6-luna')
 })
 
@@ -346,4 +369,8 @@ test('tools: write is the same as no tools line where read is the only restricti
   expect(promptOf('tools: write\ngo', opencode)).toEqual({ prompt: 'go', tools: 'write' })
   expect(promptOf('tools: write\ngo', codex).error).toBeUndefined()
   expect(promptOf('tools: edit\ngo', opencode).error).toContain('read, write')
+})
+
+test('a pi-constructor line is refused as an unknown key, not thrown on', () => {
+  expect(promptOf('pi-constructor: x\ngo', pi).error).toContain('"pi-constructor: x": unknown key')
 })

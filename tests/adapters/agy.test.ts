@@ -1,24 +1,22 @@
 import { expect, mock, type TestBody, test } from 'claude-code/testing'
-import type { AgentRecord } from '../../hooks/record'
-import { agentInfo, agentStore, ROOT, runTurn, STEP } from '../helpers'
+import type { AgentRecord } from '../../hooks/agents/record'
+import { agentInfo, agentStore, DATA, diffContent, idle, pluginData, ROOT, runTurn, STEP } from '../helpers'
 
 type TestOn = Parameters<TestBody>[1]
 type Spawn = { argv: string[]; input: string | undefined; env?: Record<string, string> }
 
 const SID = 'ab90f86d-4ea3-4fc4-8e4c-be096307339b'
 const update = (u: Record<string, unknown>) => ({ sessionId: SID, update: u })
-const text = (sessionUpdate: string, t: string) => update({ content: { text: t, type: 'text' }, sessionUpdate })
+const text = (sessionUpdate: string, messageId: string, t: string) =>
+  update({ content: { text: t, type: 'text' }, messageId, sessionUpdate })
 const used = (n: number) => update({ used: n, size: 1048576, sessionUpdate: 'usage_update' })
-// Captured from relay/relay.mjs over `agy acp --sandbox` (agy 1.5.16, gemini-3.8-flash, thought_level medium,
-// 2026-11-24), trimmed: the folder written /w, rawInput, config options and commands dropped, thinking cut short.
-// agy sends no message ids, a command's output under its own header, and its context in each usage_update.
 const CAPTURED = [
   { relay: 'session', sessionId: SID, cwd: '/w' },
   { relay: 'model', name: 'gemini-3.8-flash' },
   { relay: 'steered' },
   used(0),
   update({ title: 'Editing File Contents Script', sessionUpdate: 'session_info_update' }),
-  text('agent_thought_chunk', 'First, the task involves editing a file.\n\n\n'),
+  text('agent_thought_chunk', 'agent_thought-1', 'First, the task involves editing a file.\n\n\n'),
   used(10830),
   update({
     toolCallId: 'call_10587621314089194412',
@@ -26,7 +24,7 @@ const CAPTURED = [
     kind: 'read',
     status: 'in_progress',
     locations: [{ path: '/w/a.txt' }],
-    sessionUpdate: 'tool_call',
+    sessionUpdate: 'tool_call_update',
   }),
   update({
     toolCallId: 'call_10587621314089194412',
@@ -36,8 +34,8 @@ const CAPTURED = [
     locations: [{ path: '/w/a.txt' }],
     sessionUpdate: 'tool_call_update',
   }),
-  text('agent_message_chunk', 'Editing now'),
-  text('agent_message_chunk', '.'),
+  text('agent_message_chunk', 'agent_message-1', 'Editing now'),
+  text('agent_message_chunk', 'agent_message-1', '.'),
   used(11581),
   update({
     toolCallId: 'call_11636866082623614902',
@@ -45,14 +43,14 @@ const CAPTURED = [
     kind: 'edit',
     status: 'in_progress',
     locations: [{ path: '/w/a.txt' }],
-    sessionUpdate: 'tool_call',
+    sessionUpdate: 'tool_call_update',
   }),
   update({
     toolCallId: 'call_11636866082623614902',
     kind: 'edit',
     status: 'completed',
     title: 'File a.txt',
-    content: [{ path: '/w/a.txt', oldText: 'one\n', newText: 'two\n', type: 'diff' }],
+    content: [diffContent('/w/a.txt', 'one\n', 'two\n')],
     locations: [{ path: '/w/a.txt' }],
     rawOutput: {},
     sessionUpdate: 'tool_call_update',
@@ -63,7 +61,7 @@ const CAPTURED = [
     title: 'cat a.txt',
     kind: 'execute',
     status: 'in_progress',
-    sessionUpdate: 'tool_call',
+    sessionUpdate: 'tool_call_update',
   }),
   update({
     toolCallId: 'call_5038519635910113615',
@@ -86,23 +84,18 @@ const CAPTURED = [
     },
     sessionUpdate: 'tool_call_update',
   }),
-  text('agent_message_chunk', '\n\ntwo'),
+  text('agent_message_chunk', 'agent_message-2', '\n\ntwo'),
   used(12038),
-  {
-    relay: 'prompt_done',
-    stopReason: 'end_turn',
-    usage: {
-      inputTokens: 18113,
-      outputTokens: 1152,
-      cachedReadTokens: 27100,
-      cachedWriteTokens: 0,
-      thoughtTokens: 924,
-      totalTokens: 46365,
-    },
-  },
+  idle(SID, 'end_turn', {
+    inputTokens: 18113,
+    outputTokens: 1152,
+    cachedReadTokens: 27100,
+    cachedWriteTokens: 0,
+    thoughtTokens: 924,
+    totalTokens: 46365,
+  }),
   { relay: 'done', stopReason: 'end_turn' },
 ]
-// Captured the same way: a command that exits 1. agy reports it completed.
 const FAILED = [
   { relay: 'session', sessionId: SID, cwd: '/w' },
   { relay: 'model', name: 'gemini-3.8-flash' },
@@ -112,7 +105,7 @@ const FAILED = [
     title: 'ls missing-file',
     kind: 'execute',
     status: 'in_progress',
-    sessionUpdate: 'tool_call',
+    sessionUpdate: 'tool_call_update',
   }),
   update({
     toolCallId: 'call_16018841989160972162',
@@ -135,12 +128,15 @@ const FAILED = [
     },
     sessionUpdate: 'tool_call_update',
   }),
-  text('agent_message_chunk', 'DONE'),
-  {
-    relay: 'prompt_done',
-    stopReason: 'end_turn',
-    usage: { inputTokens: 12588, outputTokens: 39, cachedReadTokens: 8365, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 20992 },
-  },
+  text('agent_message_chunk', 'agent_message-1', 'DONE'),
+  idle(SID, 'end_turn', {
+    inputTokens: 12588,
+    outputTokens: 39,
+    cachedReadTokens: 8365,
+    cachedWriteTokens: 0,
+    thoughtTokens: 0,
+    totalTokens: 20992,
+  }),
   { relay: 'done', stopReason: 'end_turn' },
 ]
 const lines = (events: unknown[]) => `${events.map((e) => JSON.stringify(e)).join('\n')}\n`
@@ -149,16 +145,18 @@ const AGENT = agentInfo({ id: 'a1', description: 'x', type: 'via:agy' })
 function arrange(
   on: TestOn,
   spawns: Spawn[],
-  // record: what the agent's record holds at the start, as an earlier turn or process left it.
   out: { stdout?: string; stderr?: string; code?: number; record?: Partial<AgentRecord> } = { stdout: lines(CAPTURED) },
 ) {
   mock.clock(on)
   mock.env(on, { HOME: '/home/u' })
+  pluginData(on)
   on('agent.list', () => ({ value: [AGENT] }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e, next) => next(e))
   on('session.messages', () => ({ value: [] }))
-  on('process.run', () => ({ value: { exitCode: 0, stdout: '26.12.1\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', () => ({
+    value: { exitCode: 0, stdout: '26.12.1 strip\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
+  }))
   on('fs.write', () => ({ value: undefined }))
   const records = agentStore(on, { a1: { harness: 'agy', mode: 'default', ...out.record } })
   on('process.spawn', async function* (_, e) {
@@ -192,7 +190,6 @@ test('only the text after the last tool call is the answer, signed with the sess
     { kind: 'edit', title: 'File a.txt', path: '/w/a.txt' },
     { kind: 'execute', title: 'cat a.txt' },
   ])
-  // What Claude reads back from the edit and the command: the command's output without agy's header.
   expect(calls[1]).toEqual({ result: 'a.txt\n- one\n+ two' })
   expect(calls[2]).toEqual({ result: 'two' })
   expect(chunks.some((c) => c.kind === 'thinking' && c.text.includes('editing a file'))).toBe(true)
@@ -222,25 +219,40 @@ test("agy's own questions reach the person, and a message to it running steers i
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
   await runTurn($)
   expect(spawns[0]?.env?.RELAY_POLICY).toBe('ask')
-  expect(spawns[0]?.env?.RELAY_INBOX).toBe('/home/u/.claude/via/inbox/agy-a1.jsonl')
+  expect(spawns[0]?.env?.RELAY_INBOX).toBe(`${DATA}/inbox/agy-a1.jsonl`)
   expect(spawns[0]?.env?.RELAY_STEER).toBe('prompt')
 })
 
-test('bypass mode approves what agy asks', async ($, on) => {
+test("bypass mode approves what agy asks, and runs its commands outside agy's sandbox, as Codex has full access there", async ($, on) => {
   const spawns: Spawn[] = []
   arrange(on, spawns, { stdout: lines(CAPTURED), record: { mode: 'bypassPermissions' } })
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
   await runTurn($)
   expect(spawns[0]?.env?.RELAY_POLICY).toBe('allow')
   expect(spawns[0]?.env?.RELAY_AGENT_MODE).toBeUndefined()
+  expect(spawns[0]?.argv).toEqual(['node', `${ROOT}/relay/relay.mjs`, '--', 'agy', 'acp'])
 })
 
-test('dontAsk mode denies what agy asks', async ($, on) => {
+for (const [mode, agentMode] of [
+  ['acceptEdits', 'accept-edits'],
+  ['auto', 'auto'],
+] as const)
+  test(`${mode} mode runs agy in its own ${agentMode} mode, sandboxed, and asks the person what that mode leaves to them`, async ($, on) => {
+    const spawns: Spawn[] = []
+    arrange(on, spawns, { stdout: lines(CAPTURED), record: { mode } })
+    await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
+    await runTurn($)
+    expect(spawns[0]?.env).toMatchObject({ RELAY_AGENT_MODE: agentMode, RELAY_POLICY: 'ask' })
+    expect(spawns[0]?.argv).toEqual(['node', `${ROOT}/relay/relay.mjs`, '--', 'agy', 'acp', '--sandbox'])
+  })
+
+test('dontAsk mode denies what agy asks, sandboxed', async ($, on) => {
   const spawns: Spawn[] = []
   arrange(on, spawns, { stdout: lines(CAPTURED), record: { mode: 'dontAsk' } })
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
   await runTurn($)
   expect(spawns[0]?.env?.RELAY_POLICY).toBe('deny')
+  expect(spawns[0]?.argv).toEqual(['node', `${ROOT}/relay/relay.mjs`, '--', 'agy', 'acp', '--sandbox'])
 })
 
 test('the session is saved, and a follow-up loads it', async ($, on) => {
@@ -258,7 +270,6 @@ test('a lost session fails in plain words and is forgotten', async ($, on) => {
   const spawns: Spawn[] = []
   const records = arrange(on, spawns, {
     stdout: lines([{ relay: 'session_lost', message: 'Session not found: 00000000-0000-0000-0000-000000000000' }]),
-    stderr: 'acp relay: session lost: Session not found: 00000000-0000-0000-0000-000000000000\n',
     code: 1,
     record: { session: '00000000-0000-0000-0000-000000000000' },
   })

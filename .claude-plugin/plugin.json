@@ -1,7 +1,7 @@
 {
   "name": "via",
-  "version": "0.11.0",
-  "description": "Claude Code leads; Codex, Gemini (Antigravity), OpenCode and pi do the work as native subagents on your own login, saving Claude's tokens and context.",
+  "version": "0.12.0",
+  "description": "Claude Code leads; Codex, Gemini (Antigravity), OpenCode, Muse and pi do the work as native subagents on your own login, saving Claude's tokens and context.",
   "keywords": [
     "codex",
     "openai",
@@ -11,6 +11,8 @@
     "antigravity",
     "google",
     "opencode",
+    "muse",
+    "meta",
     "pi",
     "subagent",
     "multi-agent",
@@ -28,6 +30,11 @@
     "claude-code": ">=2.1.323"
   },
   "types": "./types/index.d.ts",
+  "network": {
+    "hosts": [
+      "registry.npmjs.org"
+    ]
+  },
   "userConfig": {
     "defaultModel": {
       "type": "string",
@@ -57,7 +64,10 @@
       "command": "node",
       "args": [
         "${CLAUDE_PLUGIN_ROOT}/mcp/step.mts"
-      ]
+      ],
+      "network": {
+        "hosts": []
+      }
     }
   }
 }

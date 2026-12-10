@@ -1,8 +1,7 @@
 import { expect, mock, type TestBody, test } from 'claude-code/testing'
-import type { AgentRecord } from '../hooks/record'
-import { agentInfo, agentStore, ENV, hang, lines, NODE, node, ROOT, run, type Spawn } from './helpers'
+import type { AgentRecord } from '../hooks/agents/record'
+import { agentInfo, agentStore, ENV, hang, lines, NODE, node, pinned, pluginData, ROOT, run, type Spawn } from './helpers'
 
-// The agents tool as Claude calls it: what it reads back, what via runs, and what via's store holds after.
 const TOOL = 'mcp__via__agents'
 const MINUTE = 60_000
 type Seeded = Partial<AgentRecord> & { harness: string }
@@ -10,14 +9,12 @@ type Ran = { argv: string[]; cwd?: string; env?: Record<string, string>; stdin?:
 type TestOn = Parameters<TestBody>[1]
 type TestDollar = Parameters<TestBody>[0]
 
-// via's store as another session left it: records, and the index in spawn order (oldest first).
 function stored(on: TestOn, records: Record<string, Seeded>) {
   const store = agentStore(on, records)
   store.held.set('agent-ids', Object.keys(records))
   return store
 }
 
-// Every process the tool runs, answered by `answer` (by argv); Node's own version check is answered as current.
 function processes(on: TestOn, answer: (argv: string[]) => { exitCode: number; stdout: string } = () => ({ exitCode: 0, stdout: '' })) {
   const ran: Ran[] = []
   on('process.run', (_, e) => {
@@ -28,7 +25,6 @@ function processes(on: TestOn, answer: (argv: string[]) => { exitCode: number; s
   return ran
 }
 
-// Claude Code's dialog, answered with `label`, or dismissed; each question it was asked is kept.
 function dialog(on: TestOn, label: string | 'dismiss') {
   const asked: string[] = []
   on('tool.call', { tool: 'AskUserQuestion' }, (_, e) => {
@@ -74,7 +70,6 @@ test("list shows via's agents newest first, each with the command that opens it 
     },
     { agent: 'c1', harness: 'codex', title: 'fix the build', running: false, command: "cd '/work/my repo' && codex resume cs-1" },
   ])
-  // The service check runs from home, where opencode loads no project's plugins.
   expect(ran).toEqual([{ argv: ['opencode', 'service', 'status'], cwd: '/home/u', env: undefined, stdin: undefined }])
 })
 
@@ -85,7 +80,6 @@ test('an OpenCode session is not offered while no background service runs, which
   const agents = await listed($)
   expect(agents.map((a) => a.command)).toEqual([undefined, undefined])
   expect(String(agents[0]?.why)).toContain('`opencode service start`')
-  // Asked once for the whole list.
   expect(ran).toHaveLength(1)
   const open = await call($, { action: 'open', agent: 'o1' })
   expect(open.isError).toBe(true)
@@ -105,6 +99,17 @@ test('open answers the command alone, and says when via has no folder for it', a
     isError: true,
   })
   expect((await call($, { action: 'open', agent: 'zz' })).text).toBe('via has no record of agent zz: list shows the ones it has.')
+})
+
+test('a pi agent made since pi runs over ACP opens only once pi-acp gave it a session; an older one opens by its pi-<id>', async ($, on) => {
+  mock.env(on, ENV)
+  stored(on, { p1: { harness: 'pi', sessionStored: true, cwd: '/w' }, p2: { harness: 'pi', cwd: '/w' } })
+  processes(on)
+  expect(await call($, { action: 'open', agent: 'p1' })).toEqual({
+    text: "p1 can't be opened now: it has no pi session yet.",
+    isError: true,
+  })
+  expect(await call($, { action: 'open', agent: 'p2' })).toEqual({ text: 'cd /w && pi --session pi-p2', isError: false })
 })
 
 test('a running pi agent is listed as running, and is not offered for opening until its run ends', async ($, on) => {
@@ -159,8 +164,9 @@ test('forget of a Codex agent says Codex keeps the session archived, and how to 
   mock.env(on, ENV)
   stored(on, { c1: { harness: 'codex', session: 'cs-1', cwd: '/w' } })
   dialog(on, 'Forget it')
-  // codex-acp, installed as via installs it.
   on('fs.stat', () => ({ value: { kind: 'file', size: 1, mtimeMs: 0, isLink: false } }))
+  pinned(on)
+  pluginData(on)
   const ran = processes(on, () => ({
     exitCode: 0,
     stdout: `${JSON.stringify({ relay: 'forgotten', sessionId: 'cs-1', how: 'deleted' })}\n`,
@@ -262,7 +268,6 @@ test('the tool is registered at session start, behind ToolSearch', async ($, on)
 test("an agent another Claude Code session is running shows as running, and can't be opened mid-run or forgotten", async ($, on) => {
   mock.clock(on)
   mock.env(on, ENV)
-  // Marked by the other session's run, which holds them for another minute.
   stored(on, {
     o1: { harness: 'opencode', session: 'ses_1', cwd: '/w', runningUntil: MINUTE },
     c1: { harness: 'codex', session: 'cs-1', cwd: '/w', runningUntil: MINUTE },
@@ -297,7 +302,6 @@ test('a pi run marks its record while it runs, and clears the mark when it ends'
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
   const pending = run($)
   await clock.settle()
-  // Held until its own 30 minutes are up, and a minute past.
   expect(store.record('a1')?.runningUntil).toBe(31 * MINUTE)
   await clock.advance(30 * 60 * 1000)
   await pending
@@ -313,9 +317,7 @@ test('forget deletes the session the store holds now, which another session may 
       ? { exitCode: 0, stdout: `${JSON.stringify({ relay: 'forgotten', sessionId: 'ses_new', how: 'deleted' })}\n` }
       : SERVICE_UP(argv),
   )
-  // Read once here: no session yet.
   expect((await listed($))[0]?.why).toBe('it has no opencode session yet.')
-  // Then another session's run gets one.
   store.seed('o1', { harness: 'opencode', session: 'ses_new' })
   expect((await call($, { action: 'forget', agent: 'o1' })).text).toBe(
     "Forgot o1: opencode session ses_new deleted, and via's record removed.",
@@ -335,7 +337,6 @@ test('forget deletes nothing when the session changes, or a run starts, while th
   on('tool.call', { tool: 'AskUserQuestion' }, (_, e) => {
     const questions = e.questions as { question: string }[]
     const question = questions[0]?.question ?? ''
-    // Meanwhile, elsewhere: o1's session is replaced; o2 starts a run.
     if (question.includes('(o1)')) store.seed('o1', { session: 'ses_9' })
     else store.seed('o2', { runningUntil: MINUTE })
     return { result: { questions, answers: { [question]: 'Forget it' } } }
@@ -355,10 +356,9 @@ test('forget deletes nothing when the session changes, or a run starts, while th
 
 test(
   "a pi agent's mark is held by its own timeoutMinutes, and an interrupt's run holds it again from then",
-  { options: { timeoutMinutes: 120 } },
+  { options: { timeoutMinutes: 2 } },
   async ($, on) => {
-    let now = 0
-    on('clock.now', () => ({ value: now }))
+    const clock = mock.clock(on)
     mock.env(on, ENV)
     const store = agentStore(on, { a1: { harness: 'pi' } })
     on('agent.list', () => ({ value: [agentInfo({ id: 'a1', description: 'x', type: 'via:pi' })] }))
@@ -370,33 +370,19 @@ test(
     const asked = new Promise<void>((resolve) => {
       interrupted = resolve
     })
-    const writes: string[] = []
     on('fs.write', (_, e) => {
-      writes.push(e.text)
+      if (e.text.includes('"interrupt"')) interrupted()
       return { value: undefined }
     })
     const marks: (number | undefined)[] = []
-    let started!: () => void
-    const firstSpawn = new Promise<void>((resolve) => {
-      started = resolve
-    })
     let spawned = 0
     on('process.spawn', async function* () {
       spawned += 1
       marks.push(store.record('a1')?.runningUntil)
       if (spawned === 1) {
-        started()
-        yield {
-          stream: 'stdout' as const,
-          text: `${JSON.stringify({ type: 'message_start', message: { role: 'assistant', provider: 'openrouter', model: 'kimi' } })}\n`,
-        }
+        const opening = [{ relay: 'session', sessionId: 'pi-a1' }, { relay: 'model', name: 'openrouter/kimi' }, { relay: 'steered' }]
+        yield { stream: 'stdout' as const, text: `${opening.map((event) => JSON.stringify(event)).join('\n')}\n` }
         await asked
-        // What pi prints when its extension aborts the step.
-        const aborted = {
-          type: 'message_end',
-          message: { role: 'assistant', stopReason: 'error', errorMessage: 'This operation was aborted', usage: { input: 1, output: 1 } },
-        }
-        yield { stream: 'stdout' as const, text: `${JSON.stringify(aborted)}\n` }
         return { value: { code: 0, signal: null } }
       }
       yield { stream: 'stdout' as const, text: lines }
@@ -404,15 +390,11 @@ test(
     })
     await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
     const pending = run($)
-    await firstSpawn
-    now = 100 * MINUTE
-    const sent = await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'interrupt: now do C', tool_use_id: 'i' })
-    expect(sent.result).toMatchObject({ success: true })
-    expect(writes).toContain(`${JSON.stringify({ interrupt: 'now do C' })}\n`)
-    interrupted()
+    await clock.settle()
+    await clock.advance(MINUTE)
+    await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'interrupt: now do C', tool_use_id: 'i' })
     await pending
-    // The first run until 121 minutes; the interrupt's, started at 100, until 221.
-    expect(marks).toEqual([121 * MINUTE, 221 * MINUTE])
+    expect(marks).toEqual([3 * MINUTE, 4 * MINUTE])
     expect(store.record('a1')?.runningUntil).toBeUndefined()
   },
 )

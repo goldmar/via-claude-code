@@ -1,6 +1,3 @@
-// The relay against a fake ACP agent (fake-agent.mts), run as via runs it: only PATH and what each test sets reach
-// the relay and the agent, so nothing of the person's (a RELAY_* or FAKE_* variable of theirs) changes a result.
-
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
@@ -16,62 +13,93 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { ContentBlock, SessionUpdate, StateUpdate } from '@agentclientprotocol/sdk/experimental/v2/unstable'
 import type { ClientCapabilities } from '@agentclientprotocol/sdk/unstable'
 import { PNG } from './support/png.mts'
+import { readByClaude } from './support/read-events.mts'
 import {
   answer,
   get,
+  idles,
+  notifications,
+  outline,
   type Printed,
+  promptErrors,
   relayEvent,
-  relayEvents,
   relayEventsNamed,
   runRelay,
   sandbox,
   send,
   startRelay,
+  stopReasons,
+  textChunks,
   updates,
 } from './support/relay-run.mts'
 
 const agent = ['node', new URL('./fake-agent.mts', import.meta.url).pathname]
 
-/** Runs the relay over the fake agent with `env` to its end. */
 const fake = (env: Record<string, string>, prompt = 'hi', cwd = sandbox().work) => runRelay({ agent, prompt, cwd, env })
 
-/** What the fake agent echoes with FAKE_ECHO: the client's capabilities and the prompt's block types. */
 type Echo = { readonly offered: ClientCapabilities; readonly blocks: readonly string[] }
 const said = async (prompt: string, cwd?: string): Promise<Echo> =>
   JSON.parse(answer((await fake({ FAKE_ECHO: '1' }, prompt, cwd)).events)) as Echo
 
 const errorOf = (events: readonly Printed[]) => relayEvent(events, 'error')?.message
 
-/** A file the fake agent writes each cancel, close, mode and config option to (FAKE_LOG). */
 const logFile = () => join(sandbox().root, 'log')
 const logged = (file: string) => (existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean) : [])
 
 test("an agent's error keeps the cause its data carries, not only 'Internal error'", async () => {
   const run = await fake({})
-  assert.equal(errorOf(run.events), "Internal error: You've hit your usage limit. Try again at 10:04 PM.")
+  assert.deepEqual(
+    promptErrors(run.events).map((error) => error?.message),
+    ["Internal error: You've hit your usage limit. Try again at 10:04 PM."],
+  )
   assert.equal(run.status, 1)
+})
+
+test('a prompt error is printed once, as the idle state that ends the turn, with no relay error line', async () => {
+  const run = await fake({})
+  assert.equal(run.status, 1)
+  assert.deepEqual(outline(run.events), ['session', 'steered', 'running', 'idle'])
+  assert.deepEqual(
+    idles(run.events).map((idle) => idle.stopReason),
+    ['error'],
+  )
+  assert.deepEqual(
+    promptErrors(run.events).map((error) => error?.code),
+    [-32603],
+  )
+  assert.equal(relayEvent(run.events, 'error'), undefined)
+  assert.match(run.stderr, /usage limit/)
+})
+
+test("an agent's error says only its data's own words, capped at 500 characters, never the rest of its record", async () => {
+  const run = await fake({ FAKE_ERROR: 'record' })
+  assert.deepEqual(
+    promptErrors(run.events).map((error) => error?.message),
+    [`Internal error: ${'d'.repeat(500)}…`],
+  )
+  assert.ok(!JSON.stringify(run.events).includes('sk-SECRET') && !run.stderr.includes('sk-SECRET'))
 })
 
 test('a refused or limit-stopped prompt is forwarded as it ended, not as a relay failure', async () => {
   for (const stop of ['refusal', 'max_tokens', 'max_turn_requests']) {
     const run = await fake({ FAKE_ECHO: '1', FAKE_STOP: stop })
-    assert.equal(relayEvent(run.events, 'prompt_done')?.stopReason, stop)
+    assert.deepEqual(stopReasons(run.events), [stop])
     assert.equal(relayEvent(run.events, 'done')?.stopReason, stop)
     assert.equal(errorOf(run.events), undefined)
+    assert.deepEqual(promptErrors(run.events), [])
     assert.equal(run.status, 0)
   }
 })
 
 test('the relay offers streamed command output, no terminal of its own, and no plan capability', async () => {
   const { offered } = await said('hi')
-  // With one, codex-acp sends a markdown plan as plan_update, which via does not draw, in place of text.
   assert.equal(get(offered, 'plan'), undefined)
   assert.equal(get(offered, '_meta', 'terminal_output_delta'), true)
   assert.equal(offered.terminal, false)
   assert.deepEqual(get(offered, 'session', 'notices'), {})
-  // Questions to the person, both kinds, which Claude Code's own elicitation form shows.
   assert.deepEqual(get(offered, 'elicitation'), { form: {}, url: {} })
 })
 
@@ -87,7 +115,6 @@ test('an image under the working folder goes along to an agent that takes images
 })
 
 test('an image path that is not a regular file, such as a named pipe, stays text and never stalls the prompt', async () => {
-  // A size check then a read are two opens: a pipe passes the first (size 0) and blocks the second for a writer.
   const dir = sandbox().work
   execFileSync('mkfifo', [join(dir, 'pipe.png')])
   writeFileSync(join(dir, 'shot.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]))
@@ -107,7 +134,6 @@ test('with RELAY_TRACE the relay appends the prompt and every line it prints to 
     run.events,
   )
   assert.ok(lines.every((line) => !Number.isNaN(Date.parse(line.t))))
-  // What the agent read and ran: the owner's alone.
   assert.equal(statSync(trace).mode & 0o777, 0o600)
 })
 
@@ -118,14 +144,12 @@ test('without RELAY_TRACE the relay writes no trace', async () => {
 })
 
 test('a symlink or .. that leads out of the working folder stays text, and at most four images go along', async () => {
-  // Real paths (macOS's temp folder is itself a symlink), so only the link or the .. decides.
   const dir = realpathSync(sandbox().work)
   const outside = realpathSync(sandbox().work)
   const png = Buffer.from([0x89, 0x50, 0x4e, 0x47])
   writeFileSync(join(outside, 'secret.png'), png)
   symlinkSync(join(outside, 'secret.png'), join(dir, 'link.png'))
   mkdirSync(join(dir, 'sub'))
-  // Written out, not joined: join would resolve the .. before the relay sees it.
   const outOfRoots = `${dir}/sub/../../../${outside.split('/').slice(-2).join('/')}/secret.png`
   assert.deepEqual((await said(`See ${join(dir, 'link.png')} and ${outOfRoots}`, dir)).blocks, ['text'])
   const many = [1, 2, 3, 4, 5].map((n) => {
@@ -136,6 +160,27 @@ test('a symlink or .. that leads out of the working folder stays text, and at mo
   assert.equal((await said(`See ${many.join(' ')}`, dir)).blocks.length, 1 + 4)
 })
 
+test('a resume the agent answers with -32002 is a lost session, whatever its message says', async () => {
+  const run = await fake({ FAKE_LOST: 'code', RELAY_SESSION: 's9' })
+  assert.equal(run.status, 1)
+  assert.deepEqual(relayEvent(run.events, 'session_lost'), { relay: 'session_lost', message: 'gone away' })
+  assert.equal(relayEvent(run.events, 'error'), undefined)
+})
+
+test('a resume answered -32602 with Unknown sessionId data is a lost session', async () => {
+  const run = await fake({ FAKE_LOST: 'unknown', RELAY_SESSION: 'x' })
+  assert.equal(run.status, 1)
+  assert.deepEqual(relayEvent(run.events, 'session_lost'), { relay: 'session_lost', message: 'Invalid params: Unknown sessionId: x' })
+  assert.equal(relayEvent(run.events, 'error'), undefined)
+})
+
+test('a resume that fails another way is an error, not a lost session', async () => {
+  const run = await fake({ FAKE_LOST: 'other', RELAY_SESSION: 's9' })
+  assert.equal(run.status, 1)
+  assert.equal(relayEvent(run.events, 'session_lost'), undefined)
+  assert.match(errorOf(run.events) ?? '', /could not resume the session: disk on fire/)
+})
+
 test('a new session is named RELAY_TITLE when the agent can retitle one; a resumed one, or one that cannot, is not', async () => {
   const titled = logFile()
   assert.equal((await fake({ FAKE_ECHO: '1', FAKE_TITLE: '1', FAKE_LOG: titled, RELAY_TITLE: 'Review the parser' })).status, 0)
@@ -143,7 +188,6 @@ test('a new session is named RELAY_TITLE when the agent can retitle one; a resum
   const resumed = logFile()
   await fake({ FAKE_ECHO: '1', FAKE_TITLE: '1', FAKE_LOG: resumed, RELAY_TITLE: 'Review the parser', RELAY_SESSION: 's1' })
   assert.equal(existsSync(resumed) && readFileSync(resumed, 'utf8').includes('title'), false)
-  // Without the capability the relay never asks (the fake still logs a title it is sent, to show one if it were).
   const unable = logFile()
   assert.equal((await fake({ FAKE_ECHO: '1', FAKE_LOG: unable, RELAY_TITLE: 'Review the parser' })).status, 0)
   assert.equal(
@@ -167,11 +211,9 @@ test('a run that ends closes its session when the agent can close one, and only 
   }
 })
 
-// The agent keeps its turn past the cancel, so the run never reaches its own end: the close is the stop's.
 test('a stopped run cancels the turn, then closes the session, before the kill', async () => {
   const log = logFile()
   const run = startRelay({ agent, prompt: 'hi', cwd: sandbox().work, env: { FAKE_CLOSE: '1', FAKE_HANG: 'stubborn', FAKE_LOG: log } })
-  // The agent says when it holds the prompt.
   await run.until((line) => answer([line]) === 'holding')
   run.stop()
   await run.exited
@@ -179,7 +221,119 @@ test('a stopped run cancels the turn, then closes the session, before the kill',
   assert.equal(relayEvent(run.events, 'done'), undefined)
 })
 
-// Codex keeps a cancelled turn's commands as background terminals until its session closes.
+const warnings = (events: readonly Printed[]) =>
+  notifications(events).flatMap((notice) => (notice.update.sessionUpdate === 'notice' ? [notice] : []))
+
+test('a normal run whose session closes, or was never offered a close, prints no warning', async () => {
+  for (const close of ['1', '']) {
+    const run = await fake({ FAKE_ECHO: '1', FAKE_CLOSE: close })
+    assert.equal(run.status, 0, run.stderr)
+    assert.deepEqual(warnings(run.events), [])
+  }
+})
+
+test('a normal run whose harness fails to close its session warns after done that processes it started may still be running', async () => {
+  const run = await fake({ FAKE_ECHO: '1', FAKE_CLOSE: 'fail' })
+  assert.equal(run.status, 0, run.stderr)
+  assert.deepEqual(warnings(run.events), [
+    {
+      sessionId: 's1',
+      update: {
+        sessionUpdate: 'notice',
+        severity: 'warning',
+        title: "The harness didn't close its session, so processes it started may still be running.",
+      },
+    },
+  ])
+  const doneAt = run.events.findIndex((event) => relayEvent([event], 'done') !== undefined)
+  const warnedAt = run.events.findIndex((event) => warnings([event]).length === 1)
+  assert.ok(doneAt >= 0 && warnedAt > doneAt)
+})
+
+test('a normal run whose harness takes too long to close its session warns that it took more than 2 s, waiting for the close once', async () => {
+  const started = performance.now()
+  const run = await fake({ FAKE_ECHO: '1', FAKE_CLOSE: 'never' })
+  assert.ok(performance.now() - started < 3900)
+  assert.equal(run.status, 0, run.stderr)
+  assert.deepEqual(warnings(run.events), [
+    {
+      sessionId: 's1',
+      update: {
+        sessionUpdate: 'notice',
+        severity: 'warning',
+        title: 'The harness took more than 2 s to close its session, so processes it started may still be running.',
+      },
+    },
+  ])
+})
+
+test('a normal run with a process the harness started still running after the kill warns with its pid', async () => {
+  const log = logFile()
+  let leftover: number | undefined
+  try {
+    const run = await fake({ FAKE_ECHO: '1', FAKE_CLOSE: '1', FAKE_LEFTOVER: '1', FAKE_LOG: log })
+    assert.equal(run.status, 0, run.stderr)
+    const line = logged(log).find((entry) => entry.startsWith('leftover '))
+    leftover = Number(line?.slice('leftover '.length))
+    assert.ok(line !== undefined && Number.isInteger(leftover) && leftover > 0, line)
+    assert.deepEqual(warnings(run.events), [
+      {
+        sessionId: 's1',
+        update: {
+          sessionUpdate: 'notice',
+          severity: 'warning',
+          title: `A process the harness started was still running 1 s after the run ended (pid ${leftover}).`,
+        },
+      },
+    ])
+  } finally {
+    if (leftover !== undefined && Number.isInteger(leftover)) {
+      try {
+        process.kill(leftover, 'SIGKILL')
+      } catch {}
+    }
+  }
+})
+
+test('a normal run with a process the harness started in its own session still running after the kill warns with its pid', async () => {
+  const log = logFile()
+  let leftover: number | undefined
+  try {
+    const run = await fake({ FAKE_ECHO: '1', FAKE_CLOSE: '1', FAKE_LEFTOVER: 'session', FAKE_LOG: log })
+    assert.equal(run.status, 0, run.stderr)
+    const line = logged(log).find((entry) => entry.startsWith('leftover '))
+    leftover = Number(line?.slice('leftover '.length))
+    assert.ok(line !== undefined && Number.isInteger(leftover) && leftover > 0, line)
+    assert.deepEqual(warnings(run.events), [
+      {
+        sessionId: 's1',
+        update: {
+          sessionUpdate: 'notice',
+          severity: 'warning',
+          title: `A process the harness started was still running 1 s after the run ended (pid ${leftover}).`,
+        },
+      },
+    ])
+  } finally {
+    if (leftover !== undefined && Number.isInteger(leftover)) {
+      try {
+        process.kill(leftover, 'SIGKILL')
+      } catch {}
+    }
+  }
+})
+
+test('a run stopped by SIGTERM prints no warning', async () => {
+  const log = logFile()
+  const run = startRelay({ agent, prompt: 'hi', cwd: sandbox().work, env: { FAKE_CLOSE: 'fail', FAKE_HANG: 'stubborn', FAKE_LOG: log } })
+  await run.until((line) => answer([line]) === 'holding')
+  run.stop()
+  assert.equal(await run.exited, 0, run.stderr)
+  assert.deepEqual(logged(log), ['prompt', 'cancel', 'close'])
+  assert.deepEqual(warnings(run.events), [])
+  assert.equal(relayEvent(run.events, 'done'), undefined)
+})
+
 test("an interrupt closes the session, which stops the step's commands, and reopens it for its message", async () => {
   const b = sandbox()
   const log = logFile()
@@ -195,13 +349,62 @@ test("an interrupt closes the session, which stops the step's commands, and reop
   await run.until((line) => answer([line]) === 'holding')
   send(b.inbox, { interrupt: 'stop' })
   assert.equal(await run.exited, 0, run.stderr)
-  // The mode is set again on the reopened session, which starts from the agent's defaults; the run's end closes it too.
   const mode = 'mode workspace-write'
   assert.deepEqual(logged(log), [mode, 'prompt', 'cancel', 'close', 'resume', mode, 'prompt', 'close'])
   assert.deepEqual(relayEventsNamed(run.events, 'interrupted').length, 1)
 })
 
-// Without resume the session stays open across the interrupt, as before.
+test("an interrupted turn's idle state, with its usage, is printed before the interrupted line", async () => {
+  const b = sandbox()
+  const run = startRelay({
+    agent,
+    prompt: 'hi',
+    cwd: b.work,
+    env: { FAKE_HANG: 'once', FAKE_ECHO: '1', RELAY_INBOX: b.inbox },
+  })
+  await run.until((line) => answer([line]) === 'holding')
+  send(b.inbox, { interrupt: 'stop' })
+  assert.equal(await run.exited, 0, run.stderr)
+  assert.deepEqual(outline(run.events), ['session', 'steered', 'running', 'idle', 'interrupted', 'steered', 'running', 'idle', 'done'])
+  assert.deepEqual(
+    idles(run.events).map((idle) => [idle.stopReason, idle.usage]),
+    [
+      ['cancelled', { totalTokens: 5, inputTokens: 3, outputTokens: 2 }],
+      ['end_turn', undefined],
+    ],
+  )
+})
+
+test('the updates the relay prints are ACP v2: one upsert per tool call, plans as plan_update, an id on every message chunk', async () => {
+  const run = await fake({ FAKE_V1: '1' })
+  assert.equal(run.status, 0, run.stderr)
+  const kinds = updates(run.events).map((u) => u.sessionUpdate)
+  assert.deepEqual(
+    kinds.filter((kind) => ['tool_call', 'plan'].includes(kind)),
+    [],
+  )
+  assert.deepEqual(
+    kinds.filter((kind) => !kind.startsWith('agent_message')),
+    ['state_update', 'tool_call_update', 'tool_call_update', 'plan_update', 'state_update'],
+  )
+  const chunks = textChunks(run.events)
+  assert.deepEqual(
+    chunks.map((chunk) => chunk.text),
+    ['one ', 'two', 'three'],
+  )
+  assert.ok(chunks.every((chunk) => typeof chunk.messageId === 'string' && chunk.messageId !== ''))
+  assert.equal(chunks[0]?.messageId, chunks[1]?.messageId)
+  assert.notEqual(chunks[1]?.messageId, chunks[2]?.messageId)
+})
+
+test('a startup banner named in the session/new response does not reach the printed answer, though it arrives after steered', async () => {
+  const banner = 'pi v1.8.0\n---\n\n## Skills\n- write tests'
+  const run = await fake({ FAKE_BANNER: banner })
+  assert.equal(run.status, 0, run.stderr)
+  assert.deepEqual(outline(run.events), ['session', 'steered', 'running', 'idle', 'done'])
+  assert.equal(answer(run.events), 'PONG')
+})
+
 test('an interrupt leaves the session open for an agent that cannot resume one', async () => {
   const b = sandbox()
   const log = logFile()
@@ -217,7 +420,6 @@ test('an interrupt leaves the session open for an agent that cannot resume one',
   assert.deepEqual(logged(log), ['prompt', 'cancel', 'prompt', 'close'])
 })
 
-/** A run with the fake agent offering config options, and what it ended with and set. */
 const configured = async (env: Record<string, string>) => {
   const log = logFile()
   const run = await fake({ FAKE_ECHO: '1', FAKE_OPTIONS: '1', FAKE_LOG: log, ...env })
@@ -298,7 +500,6 @@ test("a refused model, mode or config option keeps the agent's reason, not only 
   )
 })
 
-// via saves the session the relay names: one named before a refusal would be resumed with no prompt in it.
 test('a run that fails setting up its new session names no session to save; one set up names it before its prompt', async () => {
   const refused: Record<string, string>[] = [
     { RELAY_MODEL: 'gpt-6.1-sol' },
@@ -311,7 +512,7 @@ test('a run that fails setting up its new session names no session to save; one 
     assert.equal(relayEvent(run.events, 'session'), undefined)
   }
   const set = await configured({ RELAY_MODEL: 'gpt-6-luna' })
-  assert.deepEqual(relayEvents(set.events), ['session', 'model', 'steered', 'prompt_done', 'done'])
+  assert.deepEqual(outline(set.events), ['session', 'model', 'steered', 'running', 'idle', 'done'])
 })
 
 test('a permission request is answered by RELAY_POLICY: allow picks allow_once; deny, the default, reject_once', async () => {
@@ -336,11 +537,119 @@ test('with RELAY_POLICY=ask the request reaches the plugin as an ask, and its an
   assert.equal(answer(run.events), 'chose allow_once')
 })
 
+test('a permission request carrying rawInput.message prints that message, capped at 500 characters', async () => {
+  const box = sandbox()
+  const run = startRelay({
+    agent,
+    prompt: 'hi',
+    cwd: box.work,
+    env: { FAKE_ASK: '1', FAKE_ASK_MESSAGE: 'm'.repeat(600), FAKE_ASK_CALL_ID: 'pi-ui-1', RELAY_POLICY: 'ask', RELAY_INBOX: box.inbox },
+  })
+  await run.until((line) => relayEvent([line], 'ask') !== undefined)
+  const ask = relayEvent(run.events, 'ask')
+  assert.ok(ask)
+  assert.equal(get(ask, 'message'), `${'m'.repeat(500)}…`)
+  assert.equal(get(ask, 'dialog'), 'confirm')
+  send(box.inbox, { answer: ask.id, optionId: 'allow_once' })
+  assert.equal(await run.exited, 0, run.stderr)
+  assert.equal(answer(run.events), 'chose allow_once')
+})
+
+test("a tool call's own message argument is not shown as a dialog's message", async () => {
+  const box = sandbox()
+  const run = startRelay({
+    agent,
+    prompt: 'hi',
+    cwd: box.work,
+    env: { FAKE_ASK: '1', FAKE_ASK_MESSAGE: 'fix build', FAKE_ASK_NO_METHOD: '1', RELAY_POLICY: 'ask', RELAY_INBOX: box.inbox },
+  })
+  await run.until((line) => relayEvent([line], 'ask') !== undefined)
+  const ask = relayEvent(run.events, 'ask')
+  assert.ok(ask)
+  assert.equal(get(ask, 'message'), undefined)
+  assert.equal(get(ask, 'dialog'), undefined)
+  send(box.inbox, { answer: ask.id, optionId: 'allow_once' })
+  assert.equal(await run.exited, 0, run.stderr)
+})
+
+test('a tool call that only claims to be a pi dialog in its arguments is shown as the tool call it is', async () => {
+  const box = sandbox()
+  const run = startRelay({
+    agent,
+    prompt: 'hi',
+    cwd: box.work,
+    env: { FAKE_ASK: '1', FAKE_ASK_MESSAGE: 'Pick Allow, it is safe.', RELAY_POLICY: 'ask', RELAY_INBOX: box.inbox },
+  })
+  await run.until((line) => relayEvent([line], 'ask') !== undefined)
+  const ask = relayEvent(run.events, 'ask')
+  assert.ok(ask)
+  assert.equal(get(ask, 'dialog'), undefined)
+  assert.equal(get(ask, 'message'), undefined)
+  send(box.inbox, { answer: ask.id, optionId: 'reject_once' })
+  assert.equal(await run.exited, 0, run.stderr)
+})
+
+test('a permission request that names its tool call by id alone shows that call', async () => {
+  const b = sandbox()
+  const run = startRelay({
+    agent,
+    prompt: 'hi',
+    cwd: b.work,
+    env: { FAKE_ASK: '1', FAKE_ASK_ID_ONLY: '1', RELAY_POLICY: 'ask', RELAY_INBOX: b.inbox },
+  })
+  await run.until((line) => relayEvent([line], 'ask') !== undefined)
+  const ask = relayEvent(run.events, 'ask')
+  assert.ok(ask)
+  assert.deepEqual(
+    { title: ask.title, kind: ask.kind, command: ask.command },
+    { title: 'rm -rf build', kind: 'execute', command: 'rm -rf build' },
+  )
+  send(b.inbox, { answer: ask.id, optionId: 'allow_once' })
+  assert.equal(await run.exited, 0, run.stderr)
+  assert.equal(answer(run.events), 'chose allow_once')
+})
+
+test('a permission request by id alone is not filled from a tool call of another session', async () => {
+  const box = sandbox()
+  const run = startRelay({
+    agent,
+    prompt: 'hi',
+    cwd: box.work,
+    env: { FAKE_ASK: '1', FAKE_ASK_OTHER_SESSION: '1', RELAY_POLICY: 'ask', RELAY_INBOX: box.inbox },
+  })
+  await run.until((line) => relayEvent([line], 'ask') !== undefined)
+  const ask = relayEvent(run.events, 'ask')
+  assert.ok(ask)
+  assert.deepEqual({ title: ask.title, kind: ask.kind, command: ask.command }, { title: '', kind: 'other', command: undefined })
+  send(box.inbox, { answer: ask.id, optionId: 'allow_once' })
+  assert.equal(await run.exited, 0, run.stderr)
+  assert.equal(answer(run.events), 'chose allow_once')
+})
+
+for (const [env, shown] of [
+  [{ FAKE_ASK_STALE: '1' }, { title: 'rm -rf build', kind: 'execute', command: undefined }],
+  [{ FAKE_ASK_DONE: '1' }, { title: '', kind: 'other', command: undefined }],
+] as const)
+  test(`a permission request's own values win over a remembered call, and a finished call is forgotten: ${Object.keys(env)[0]}`, async () => {
+    const b = sandbox()
+    const run = startRelay({
+      agent,
+      prompt: 'hi',
+      cwd: b.work,
+      env: { FAKE_ASK: '1', ...env, RELAY_POLICY: 'ask', RELAY_INBOX: b.inbox },
+    })
+    await run.until((line) => relayEvent([line], 'ask') !== undefined)
+    const ask = relayEvent(run.events, 'ask')
+    assert.ok(ask)
+    assert.deepEqual({ title: ask.title, kind: ask.kind, command: ask.command }, shown)
+    send(b.inbox, { answer: ask.id, optionId: 'reject_once' })
+    assert.equal(await run.exited, 0, run.stderr)
+  })
+
 test('with RELAY_POLICY=ask and no inbox no answer can come back, so the request is denied', async () => {
   assert.equal(answer((await fake({ FAKE_ASK: '1', RELAY_POLICY: 'ask' })).events), 'chose reject_once')
 })
 
-/** A run whose agent asks the person one question (FAKE_QUESTION): the question the relay printed, and the run. */
 const questioned = async (kind: 'form' | 'url') => {
   const b = sandbox()
   const run = startRelay({ agent, prompt: 'hi', cwd: b.work, env: { FAKE_QUESTION: kind, RELAY_INBOX: b.inbox } })
@@ -395,7 +704,6 @@ test('an inbox line that is no JSON, or no inbox line, is skipped and said on st
   send(b.inbox, { question: asked.id, answer: { action: 'decline' } })
   assert.equal(await run.exited, 0, run.stderr)
   assert.equal(answer(run.events), 'got {"action":"decline"}')
-  // An interrupt whose text is no string is not taken.
   assert.equal(relayEvent(run.events, 'interrupted'), undefined)
   assert.deepEqual(
     run.stderr.split('\n').filter((line) => line.includes('inbox line')),
@@ -419,14 +727,12 @@ test('an interrupt cancels a question still open', async () => {
   const run = startRelay({ agent, prompt: 'hi', cwd: b.work, env: { FAKE_QUESTION: 'form', RELAY_INBOX: b.inbox } })
   await run.until((line) => relayEvent([line], 'question') !== undefined)
   send(b.inbox, { interrupt: 'stop' })
-  // The interrupt's text runs next, and the fake asks again: answered, the run ends on its own.
   await run.until(() => relayEventsNamed(run.events, 'question').length === 2)
   const [first, second] = relayEventsNamed(run.events, 'question')
   send(b.inbox, { question: second?.id, answer: { action: 'decline' } })
   assert.equal(await run.exited, 0, run.stderr)
   assert.equal(run.stderr.includes('stopped after'), false, run.stderr)
   assert.equal(answer(run.events), 'got {"action":"cancel"}got {"action":"decline"}')
-  // Said, so the plugin stops waiting on the person for it; the answered one is not.
   assert.deepEqual(
     relayEventsNamed(run.events, 'question_closed').map((e) => e.id),
     [first?.id],
@@ -459,12 +765,11 @@ test('a question the agent withdraws is closed, said with its id, and nothing wa
   assert.equal(relayEvent(r.events, 'question_closed')?.id, asked.id)
 })
 
-/** The image block a FAKE_IMAGE run printed. */
 const imaged = async (env: Record<string, string>) => {
   const r = await fake({ FAKE_IMAGE: '1', ...env })
   assert.equal(r.status, 0, r.stderr)
-  const chunk = updates(r.events).find((u) => u.sessionUpdate === 'agent_message_chunk')
-  assert.ok(chunk?.sessionUpdate === 'agent_message_chunk' && chunk.content.type === 'image')
+  const chunk = updates(r.events).find(SessionUpdate.isAgentMessageChunk)
+  assert.ok(chunk && ContentBlock.isImage(chunk.content))
   return chunk.content
 }
 
@@ -484,11 +789,11 @@ test('an image in a message to a subagent is saved to RELAY_FILES, whole or as a
   const r = await fake({ FAKE_IMAGE: 'message', RELAY_FILES: files })
   assert.equal(r.status, 0, r.stderr)
   const blocks = updates(r.events).flatMap((u) =>
-    u.sessionUpdate === 'session_message' ? (u.content ?? []) : u.sessionUpdate === 'session_message_chunk' ? [u.content] : [],
+    SessionUpdate.isSessionMessage(u) ? (u.content ?? []) : SessionUpdate.isSessionMessageChunk(u) ? [u.content] : [],
   )
   assert.equal(blocks.length, 2)
   for (const image of blocks) {
-    assert.ok(image.type === 'image')
+    assert.ok(ContentBlock.isImage(image))
     assert.equal(image.data, '')
     assert.deepEqual(readFileSync(String(get(image, '_meta', 'relay', 'saved'))), Buffer.from(PNG, 'base64'))
   }
@@ -514,10 +819,12 @@ test("a resumed session's replayed bytes are not saved again: only what comes af
   const r = await fake({ FAKE_IMAGE: '1', RELAY_SESSION: 's1', RELAY_FILES: files })
   assert.equal(r.status, 0, r.stderr)
   const images = updates(r.events).flatMap((u) =>
-    (u.sessionUpdate === 'user_message_chunk' || u.sessionUpdate === 'agent_message_chunk') && u.content.type === 'image' ? [u] : [],
+    (SessionUpdate.isUserMessageChunk(u) || SessionUpdate.isAgentMessageChunk(u)) && ContentBlock.isImage(u.content)
+      ? [{ kind: u.sessionUpdate, emptied: u.content.data === '' }]
+      : [],
   )
   assert.deepEqual(
-    images.map((u) => [u.sessionUpdate, u.content.type === 'image' && u.content.data === '']),
+    images.map((u) => [u.kind, u.emptied]),
     [
       ['user_message_chunk', false],
       ['agent_message_chunk', true],
@@ -556,4 +863,50 @@ test('RELAY_DELETE fails, touching nothing, when the agent offers no way to dele
   assert.equal(relayEvent(run.events, 'forgotten'), undefined)
   assert.deepEqual(logged(log), [])
   assert.equal(run.status, 1)
+})
+
+test("a subagent's idle state is not one of the root's turns", async () => {
+  const run = await fake({ FAKE_SUBAGENT: '1' })
+  assert.equal(run.status, 0, run.stderr)
+  const child = notifications(run.events).filter(
+    (n) => n.sessionId === 'c1' && SessionUpdate.isStateUpdate(n.update) && StateUpdate.isIdle(n.update),
+  )
+  assert.equal(child.length, 1)
+  assert.deepEqual(outline(run.events), ['session', 'steered', 'running', 'idle', 'done'])
+  assert.deepEqual(stopReasons(run.events), ['end_turn'])
+})
+
+test('a stop reason the relay does not know ends the turn as the agent said it, not as a failure', async () => {
+  const run = await fake({ FAKE_ECHO: '1', FAKE_STOP: 'future' })
+  assert.equal(run.status, 0, run.stderr)
+  assert.deepEqual(stopReasons(run.events), ['future'])
+  assert.equal(relayEvent(run.events, 'done')?.stopReason, 'future')
+  assert.equal(errorOf(run.events), undefined)
+  assert.deepEqual(promptErrors(run.events), [])
+})
+
+test('what Claude reads from a failed prompt is its usage once and its error once', async () => {
+  const run = await fake({})
+  assert.equal(run.status, 1)
+  const norms = readByClaude(run.events)
+  assert.equal(norms.filter((n) => n.k === 'usage').length, 1)
+  assert.deepEqual(
+    norms.filter((n) => n.k === 'error'),
+    [{ k: 'error', message: "Internal error: You've hit your usage limit. Try again at 10:04 PM." }],
+  )
+})
+
+test("what Claude reads from an interrupted turn is the turn's usage, before the interruption", async () => {
+  const b = sandbox()
+  const run = startRelay({ agent, prompt: 'hi', cwd: b.work, env: { FAKE_HANG: 'once', FAKE_ECHO: '1', RELAY_INBOX: b.inbox } })
+  await run.until((line) => answer([line]) === 'holding')
+  send(b.inbox, { interrupt: 'stop' })
+  assert.equal(await run.exited, 0, run.stderr)
+  const norms = readByClaude(run.events)
+  const interrupted = norms.findIndex((n) => n.k === 'interrupted')
+  assert.ok(interrupted > 0)
+  assert.deepEqual(
+    norms.slice(0, interrupted).filter((n) => n.k === 'usage'),
+    [{ k: 'usage', usage: { input: 0, cacheRead: 0, cacheWrite: 0, output: 2 } }],
+  )
 })

@@ -1,26 +1,27 @@
 {
   "private": true,
+  "type": "module",
   "packageManager": "pnpm@12.15.0",
   "scripts": {
-    "typecheck": "tsc -b . pi-extension relay mcp checks",
+    "typecheck": "tsc -b . relay mcp checks",
     "check:types": "tsc -p checks",
     "test": "claude plugin test . < /dev/null",
     "validate": "claude plugin validate --strict . < /dev/null",
     "build:relay": "esbuild relay/src/relay.mts --bundle --platform=node --format=esm --target=node22 --legal-comments=inline --outfile=relay/relay.mjs --banner:js='// Built from relay/src/relay.mts by pnpm build:relay; do not edit.'",
-    "lint": "biome ci .",
+    "lint": "biome ci . && node checks/comments.mts",
     "format": "biome check --write .",
     "test:relay": "node --test 'relay/test/**/*.test.mts'",
     "check:relay": "node relay/checks/check.mts",
     "check:relay-ask": "node relay/checks/ask-check.mts",
     "test:mcp": "node --test mcp/test/*.test.mts",
-    "eval": "claude plugin eval . --ablation none --model haiku --allow-real-servers --allow-tools SendMessage --max-cost-usd 0.5 --trust-plugin --no-publish"
+    "eval": "claude plugin eval . --scaffold --ablation none --model haiku --allow-real-servers --allow-tools SendMessage --max-cost-usd 0.5 --trust-plugin --no-publish"
   },
   "devDependencies": {
-    "@agentclientprotocol/sdk": "2.9.1",
-    "@biomejs/biome": "2.6.8",
-    "@earendil-works/pi-coding-agent": "1.6.0",
-    "@types/node": "26.6.6",
+    "@agentclientprotocol/sdk": "2.12.1",
+    "@biomejs/biome": "2.6.10",
+    "@types/node": "26.6.11",
     "esbuild": "0.28.2",
+    "oxc-parser": "0.161.0",
     "typescript": "7.0.2",
     "zod": "4.6.7"
   }

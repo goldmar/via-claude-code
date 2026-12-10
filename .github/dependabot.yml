@@ -2,7 +2,7 @@ version: 2
 updates:
   # Actions use major tags; this opens a PR when a new major is out.
   # Dev dependencies are types and the compiler. A harness bump that moves a type
-  # out of reach fails `pnpm typecheck` (see hooks/adapters/pi.ts).
+  # out of reach fails `pnpm typecheck` (see checks/sdk.ts).
   - package-ecosystem: npm
     directory: /
     schedule:
@@ -14,6 +14,13 @@ updates:
   # What a pinned via installs on people's machines: a bump here is the reviewed update.
   - package-ecosystem: npm
     directory: /relay/codex-acp
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]
+  - package-ecosystem: npm
+    directory: /relay/pi-acp
     schedule:
       interval: weekly
     groups:

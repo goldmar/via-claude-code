@@ -1,0 +1,109 @@
+import type { EngineInterface, ProcessSpawnRequest, TurnStepChunk } from 'claude-code'
+import type { Choice } from '../../types'
+import type { Adapter, Mode } from '../harness/adapter'
+import { nearestModels } from '../harness/prompt'
+import { closeChildren, route } from '../nested/core/children'
+import type { Inbox } from '../questions/steer'
+import { answerAsk, closeInbox, undeliveredNotice, undeliveredSteers } from '../questions/steer'
+import { dataDir } from '../shared/data'
+import type { World } from '../world'
+import { engine, type RunResult } from './core/engine'
+import type { Mark } from './core/steps'
+
+export const notActive = (name: string) =>
+  `The via plugin did not run this task, so ${name} did not answer it. Check the plugin is loaded in /plugin and restart Claude Code.`
+export const cutOff = (name: string) =>
+  `This ${name} run was cut off before it answered, as happens when the session is sent to the background. Send the task again to run it.`
+export const notActivePrompt = (name: string) =>
+  `You are not ${name}: this plugin did not take this step. Use no tools and do not attempt the task. Reply with exactly this and nothing else:\n\n${notActive(name)}`
+export type { RunResult }
+export type RunInput = {
+  agentId: string
+  choice: Choice
+  prompt: string
+  signal: AbortSignal
+  inbox: Inbox | undefined
+  session: string | undefined
+  block?: number
+  guard: Readonly<Record<string, string>> | undefined
+  mode: Mode
+  installed?: string
+  models?: readonly string[]
+  save(session: string): Promise<void>
+}
+
+async function relayed(
+  $: Pick<EngineInterface, 'clock' | 'env' | 'plugin' | 'process'>,
+  world: Pick<World, 'records'>,
+  agentId: string,
+  request: ProcessSpawnRequest,
+): Promise<ProcessSpawnRequest> {
+  if (request.argv[1] !== `${$.plugin.root}/relay/relay.mjs`) return request
+  const title = world.records.get(agentId)?.description
+  const data = (await $.env.get('VIA_TRACE')) === '1' ? await dataDir($) : undefined
+  return {
+    ...request,
+    env: {
+      ...request.env,
+      ...(title ? { RELAY_TITLE: title } : {}),
+      ...(data ? { RELAY_TRACE: `${data}/traces/${agentId}-${await $.clock.now()}.jsonl` } : {}),
+    },
+  }
+}
+
+export async function* run(
+  world: World,
+  adapter: Adapter,
+  $: Pick<EngineInterface, 'process' | 'clock' | 'plugin' | 'fs' | 'env' | 'ui'>,
+  { agentId, choice, prompt, signal, inbox, session, block = 0, guard, mode, installed, models = [], save }: RunInput,
+): AsyncGenerator<TurnStepChunk | Mark, RunResult> {
+  const request = adapter.start({
+    choice,
+    prompt,
+    session,
+    agentId,
+    root: $.plugin.root,
+    inbox: inbox?.path,
+    files: inbox?.files,
+    guard,
+    mode,
+    installed,
+  })
+  const type = `${$.plugin.name}:${adapter.name}`
+  const feed = $.process.spawn(await relayed($, world, agentId, request))
+  return yield* engine(
+    feed,
+    {
+      name: adapter.name,
+      timeoutMinutes: world.timeoutMinutes,
+      after: (ms, wake) => $.clock.after(ms, wake),
+      save,
+      answer: (ask) => void answerAsk($, { inboxes: world.inboxes, agentId, inbox, ask, harness: adapter.name }),
+      close: async (stopped) => {
+        closeChildren(world, agentId, stopped === undefined ? undefined : 'the harness run was stopped')
+        if (inbox) await closeInbox($, inbox, agentId, world.inboxes)
+      },
+      interrupt: () => inbox?.interrupt,
+      steersLeft: (steered) => undeliveredSteers(inbox, steered),
+      undelivered: (steered) => undeliveredNotice(inbox, steered, adapter.name),
+      requested: () => adapter.model(choice),
+      nearest: (model) => nearestModels(model, models),
+    },
+    {
+      ports: {
+        name: adapter.name,
+        interrupted: () => {
+          if (inbox) inbox.interrupt = undefined
+        },
+        route: (event) => route(world, agentId, type, event),
+      },
+      parse: adapter.events(session),
+      block,
+      session,
+      prompt,
+      model: choice.model,
+      models,
+      signal,
+    },
+  )
+}

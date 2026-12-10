@@ -1,0 +1,89 @@
+import type * as acp from '@agentclientprotocol/sdk/unstable'
+import type { Shell } from './relay.mts'
+
+export type Banner = { readonly text: string; seen: string }
+export type Banners = Map<string, Banner>
+
+const startupInfoOf = (opened: unknown): string | undefined => {
+  if (typeof opened !== 'object' || opened === null) return undefined
+  const meta = (opened as { _meta?: unknown })._meta
+  if (typeof meta !== 'object' || meta === null) return undefined
+  const piAcp = (meta as { piAcp?: unknown }).piAcp
+  if (typeof piAcp !== 'object' || piAcp === null) return undefined
+  const startupInfo = (piAcp as { startupInfo?: unknown }).startupInfo
+  return typeof startupInfo === 'string' && startupInfo ? startupInfo : undefined
+}
+
+export const noteBanner = (banners: Banners, sessionId: string, opened: unknown): void => {
+  const startupInfo = startupInfoOf(opened)
+  if (startupInfo) banners.set(sessionId, { text: startupInfo, seen: '' })
+}
+
+export const dropBanner = (banners: Banners, notification: acp.SessionNotification): boolean => {
+  const banner = banners.get(notification.sessionId)
+  const update = notification.update
+  if (!banner || update.sessionUpdate !== 'agent_message_chunk' || update.content.type !== 'text') return false
+  const seen = banner.seen + update.content.text
+  if (!banner.text.startsWith(seen)) {
+    banners.delete(notification.sessionId)
+    return false
+  }
+  if (seen === banner.text) banners.delete(notification.sessionId)
+  else banner.seen = seen
+  return true
+}
+
+const JSON_RPC_INTERNAL_ERROR = -32603
+const SESSION_NOT_FOUND = -32002
+type Offers = { readonly archive?: unknown; readonly delete?: unknown } | null | undefined
+
+export const pause = (ms: number): Promise<unknown> => new Promise((resolve) => setTimeout(resolve, ms))
+
+export const codeOf = (error: unknown): unknown => (error as { code?: unknown } | null | undefined)?.code
+
+export const rpcCode = (error: unknown): number => {
+  const code = codeOf(error)
+  return typeof code === 'number' ? code : JSON_RPC_INTERNAL_ERROR
+}
+
+const howToForget = (offered: Offers): 'archived' | 'deleted' | undefined => {
+  if (offered?.archive) return 'archived'
+  return offered?.delete ? 'deleted' : undefined
+}
+
+export const forgetSession = async (
+  shell: Shell,
+  sessionId: string,
+  offered: Offers,
+  call: (how: 'archived' | 'deleted') => Promise<unknown>,
+): Promise<void> => {
+  const how = howToForget(offered)
+  if (how === undefined) return shell.fail('the agent offers no way to delete or archive a session')
+  const gone = await call(how).then(
+    () => false,
+    (error: unknown) => {
+      if (codeOf(error) === SESSION_NOT_FOUND) return true
+      return shell.fail(`could not ${how === 'archived' ? 'archive' : 'delete'} the session: ${shell.reason(error)}`)
+    },
+  )
+  shell.out({ relay: 'forgotten', sessionId, how: gone ? 'gone' : how })
+  return shell.stop(0)
+}
+
+const lostSession = (shell: Shell, error: unknown): never => {
+  const message = shell.reason(error)
+  const rawData = (error as { data?: unknown } | null | undefined)?.data
+  const data = typeof rawData === 'string' ? rawData : JSON.stringify(rawData ?? '')
+  const heard = `${message} ${data}`
+  const lost = codeOf(error) === SESSION_NOT_FOUND || /not found/i.test(heard) || heard.includes('Unknown sessionId')
+  if (!lost) return shell.fail(`could not resume the session: ${message}`)
+  shell.out({ relay: 'session_lost', message })
+  return process.exit(1)
+}
+
+export const openSession = async <Resumed, Created>(
+  shell: Shell,
+  resume: string | undefined,
+  resumeIt: (sessionId: string) => Promise<Resumed>,
+  create: () => Promise<Created>,
+): Promise<Resumed | Created> => (resume ? await resumeIt(resume).catch((error: unknown) => lostSession(shell, error)) : await create())

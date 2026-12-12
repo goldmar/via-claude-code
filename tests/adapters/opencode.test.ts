@@ -501,9 +501,17 @@ test("a harness's subagent is an agent nested under the via agent, with the chil
   })
 })
 
-test('a background nested agent shows its harness subagent from the parent run', async ($, on) => {
-  arrange(on, [], { stdout: lines(NESTED) })
-  on('agent.spawn', () => ({ model: 'x', agentId: 'n1' }))
+test('a nested agent attaches to its existing harness child before its spawn returns', async ($, on) => {
+  const spawns: Spawn[] = []
+  arrange(on, spawns, { stdout: lines(NESTED) })
+  on('agent.spawn', async (_, e) => {
+    await $.classic.SubagentStart({ agent_id: 'n1', agent_type: 'via:opencode', permission_mode: 'default' })
+    await $.turn.start({ turnId: 't2', agentId: 'n1', text: e.prompt })
+    const nested = await runTurn($, { ...STEP, turnId: 't2', agentId: 'n1' })
+    expect(nested.calls).toEqual([{ result: 'Done; no output reported.' }])
+    expect(nested.result.answer).toBe('steps.ts\n\n— answered by opencode subagent')
+    return { model: 'x', agentId: 'n1' }
+  })
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
   const first = await runTurn($)
   const call = first.chunks.find((c) => c.kind === 'tool')
@@ -513,10 +521,7 @@ test('a background nested agent shows its harness subagent from the parent run',
     model: 'x',
     agentId: 'n1',
   })
-  await $.turn.start({ turnId: 't2', agentId: 'n1', text: 'List acp' })
-  const nested = await runTurn($, { ...STEP, turnId: 't2', agentId: 'n1' })
-  expect(nested.calls).toEqual([{ result: 'Done; no output reported.' }])
-  expect(nested.result.answer).toBe('steps.ts\n\n— answered by opencode subagent')
+  expect(spawns).toHaveLength(1)
 })
 
 test('an answer followed by a last plan update is said again in the last step', async ($, on) => {

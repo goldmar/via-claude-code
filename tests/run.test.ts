@@ -330,7 +330,7 @@ test('a step with no turn and no saved report says the run was cut off, not that
 
 test('a spawn keeps its harness in the store, and parallel spawns keep each other', async ($, on) => {
   const store = agentStore(on)
-  on('agent.spawn', (_, e) => ({ model: 'haiku', agentId: e.prompt === 'two' ? 'a2' : 'a1' }))
+  on('agent.spawn', (_, e) => ({ model: 'haiku', agentId: e.tool_use_id === 'toolu_two' ? 'a2' : 'a1' }))
   const spawn = (prompt: string) =>
     $.agent.spawn({
       tool_use_id: `toolu_${prompt}`,

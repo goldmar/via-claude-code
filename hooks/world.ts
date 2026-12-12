@@ -2,11 +2,18 @@ import type { Steps } from './acp/steps'
 import type { Adapter } from './adapter'
 import type { Children } from './children'
 import type { Installs } from './install'
-import type { Records } from './record'
+import type { AgentRecord, Records } from './record'
 import type { Asking, Handed, Inbox } from './steer'
 
 export type Turn = { prompt: string; done?: true; wake?: true; failure?: string }
-type StartingAgent = { harness: string; agentId?: string; skipped: Set<string> }
+export type Launch = {
+  record: AgentRecord
+  prompt: string
+  background: boolean
+  nestedKey?: string
+  bound?: string
+}
+type Started = { harness: string; mode?: string; cwd: string }
 
 export type World = Steps<Handed> &
   Children &
@@ -19,7 +26,8 @@ export type World = Steps<Handed> &
     timeoutMinutes: number
     turns: Map<string, Turn>
     seeds: Map<string, string>
-    starting: Map<Promise<string | undefined>, StartingAgent>
+    launches: Map<string, Launch>
+    started: Map<string, Started>
     others: Set<string>
     inboxes: Map<string, Inbox>
   }

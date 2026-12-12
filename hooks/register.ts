@@ -12,7 +12,7 @@ import { createRecord, recordOf, updateRecord } from './record'
 import { notActivePrompt } from './run'
 import { answerQuestion, awayWait, sendMessage, showQuestions, steer, typed } from './steer'
 import { adapterOf, turnStep } from './turn'
-import type { World } from './world'
+import type { Launch, World } from './world'
 
 async function onPath($: Pick<EngineInterface, 'env' | 'fs'>, bin: string): Promise<boolean> {
   const path = (await $.env.get('PATH')) ?? ''
@@ -104,6 +104,24 @@ function handsBack(e: { permissionMode?: string; isTeammate?: boolean; workflow?
   return e.permissionMode === 'auto' && !e.isTeammate && e.workflow === undefined && !e.fork
 }
 
+function bindLaunch(w: World, agentId: string, launch: Launch): void {
+  const started = w.started.get(agentId)
+  const old = w.records.get(agentId)
+  const record = old?.harness === launch.record.harness && !old.rebuilt ? old : { ...launch.record }
+  Object.assign(record, launch.record, {
+    mode: started?.mode ?? launch.record.mode,
+    cwd: started?.cwd ?? record.cwd,
+  })
+  if (launch.nestedKey !== undefined) {
+    record.nested = true
+    w.nested.set(agentId, launch.nestedKey)
+  }
+  if (launch.background) w.background.add(agentId)
+  else w.background.delete(agentId)
+  w.records.set(agentId, record)
+  launch.bound = agentId
+}
+
 export const register: Register = (on, options) => {
   const asked = options.timeoutMinutes
   const world: World = {
@@ -113,7 +131,8 @@ export const register: Register = (on, options) => {
     timeoutMinutes: typeof asked === 'number' && Number.isFinite(asked) && asked > 0 ? asked : 30,
     turns: new Map(),
     seeds: new Map(),
-    starting: new Map(),
+    launches: new Map(),
+    started: new Map(),
     records: new Map(),
     installs: new Map(),
     others: new Set(),
@@ -199,13 +218,20 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  on('classic.SubagentStart', ($, e, next) => {
+    const [plugin, harness = ''] = e.agent_type.split(':')
+    if (plugin === $.plugin.name && world.adapters.has(harness))
+      world.started.set(e.agent_id, { harness, mode: e.permission_mode, cwd: e.cwd })
+    return next(e)
+  })
+
   on('agent.spawn', async ($, e, next) => {
     const [plugin, name = ''] = (e.subagentType ?? '').split(':')
     const adapter = plugin === $.plugin.name ? world.adapters.get(name) : undefined
     if (!adapter) return next(e)
-    const key = e.tool_use_id.startsWith(CHILD_CALL) ? world.spawns.get(e.tool_use_id) : undefined
-    const channel = key === undefined ? undefined : world.channels.get(key)
-    if (key !== undefined) {
+    const nestedKey = e.tool_use_id.startsWith(CHILD_CALL) ? world.spawns.get(e.tool_use_id) : undefined
+    const channel = nestedKey === undefined ? undefined : world.channels.get(nestedKey)
+    if (nestedKey !== undefined) {
       world.spawns.delete(e.tool_use_id)
       if (!e.background) {
         if (channel) channel.read = true
@@ -213,46 +239,39 @@ export const register: Register = (on, options) => {
       }
     }
     const choice = e.resume ? undefined : choiceOf(world, adapter, e.prompt)
-    const shown = choice && !e.workflow ? [choice.model, choice.thinking].filter(Boolean).join(' · ') : ''
-    const terms = { harness: adapter.name, handback: handsBack(e), mode: e.permissionMode ?? 'default' }
-    const title = key === undefined ? shown : channel?.model
-    const model = key === undefined ? choice?.model : channel?.model
-    let published!: (agentId?: string) => void
-    const pending = new Promise<string | undefined>((resolve) => {
-      published = resolve
-    })
-    const start = { harness: adapter.name, agentId: e.resume?.agentId, skipped: new Set<string>() }
-    world.starting.set(pending, start)
+    const title =
+      nestedKey === undefined ? (choice && !e.workflow ? [choice.model, choice.thinking].filter(Boolean).join(' · ') : '') : channel?.model
+    const model = nestedKey === undefined ? choice?.model : channel?.model
+    const launch: Launch = {
+      record: { harness: adapter.name, handback: handsBack(e), mode: e.permissionMode ?? 'default', description: e.description },
+      prompt: e.prompt,
+      background: e.background,
+      nestedKey,
+    }
+    const resume = e.resume?.agentId
+    if (resume) await recordOf(world, $, resume)
+    const marker = resume || crypto.randomUUID()
+    world.launches.set(marker, launch)
     try {
-      const input =
-        key !== undefined || choice
-          ? { ...e, model: model ?? adapter.name, ...(title ? { description: `${e.description} · ${title}` } : {}) }
-          : e
+      const input = e.resume
+        ? e
+        : {
+            ...e,
+            model: model ?? adapter.name,
+            ...(title ? { description: `${e.description} · ${title}` } : {}),
+            ...(!e.workflow ? { prompt: `[via-start:${marker}]\n${e.prompt}` } : {}),
+          }
       const started = await next(input)
-      if (!started.agentId) return started
-      start.agentId = started.agentId
-      if (key !== undefined) {
-        world.nested.set(started.agentId, key)
-        world.background.add(started.agentId)
-        await createRecord(world, $, started.agentId, { ...terms, nested: true, description: e.description })
-        published(started.agentId)
-        return started
+      if (!started.agentId || (launch.bound && launch.bound !== started.agentId)) return started
+      if (!launch.bound) {
+        bindLaunch(world, started.agentId, launch)
+        world.seeds.set(started.agentId, e.prompt)
       }
-      if (e.background) world.background.add(started.agentId)
-      else world.background.delete(started.agentId)
-      const cwd = await $.session.cwd().catch(() => undefined)
-      const kept = await recordOf(world, $, started.agentId)
-      const saved =
-        kept !== undefined && !kept.rebuilt
-          ? updateRecord(world, $, started.agentId, { ...terms, description: e.description || kept.description, cwd: kept.cwd ?? cwd })
-          : createRecord(world, $, started.agentId, { ...terms, description: e.description, cwd })
-      await saved
-      if (!start.skipped.has(started.agentId)) world.seeds.set(started.agentId, e.prompt)
-      published(started.agentId)
+      const record = world.records.get(started.agentId)
+      if (record) await createRecord(world, $, started.agentId, record)
       return started
     } finally {
-      world.starting.delete(pending)
-      published()
+      world.launches.delete(marker)
     }
   })
 
@@ -268,7 +287,18 @@ export const register: Register = (on, options) => {
         world.turns.set(e.turnId, { prompt: '', wake: true })
         return next(e)
       }
-      world.turns.set(e.turnId, { prompt: unwrapped(rest ?? e.text) })
+      const text = unwrapped(rest ?? e.text)
+      const tagged = /^\[via-start:([0-9a-f-]{36})\]\r?\n/.exec(text)
+      const key = tagged?.[1] ?? e.agentId
+      const launch = world.launches.get(key)
+      const observed = world.started.get(e.agentId)
+      let prompt = tagged ? text.slice(tagged[0].length) : text
+      if (launch && (!tagged || observed?.harness === launch.record.harness)) {
+        world.launches.delete(key)
+        bindLaunch(world, e.agentId, launch)
+        prompt ||= launch.prompt
+      }
+      world.turns.set(e.turnId, { prompt })
     }
     return next(e)
   })
@@ -291,9 +321,7 @@ export const register: Register = (on, options) => {
     world.turns.delete(e.turnId)
     if (e.agentId !== undefined) {
       world.seeds.delete(e.agentId)
-      for (const start of world.starting.values()) {
-        if (start.agentId === undefined || start.agentId === e.agentId) start.skipped.add(e.agentId)
-      }
+      world.started.delete(e.agentId)
     }
     for (const [agentId, job] of world.jobs) if (job.turnId === e.turnId) await endJob(world, agentId)
     return next(e)

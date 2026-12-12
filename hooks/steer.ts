@@ -96,12 +96,22 @@ export async function sendMessage(w: World, $: Parameters<SendHook>[0], e: Param
 export async function steer($: Pick<EngineInterface, 'fs'>, inbox: Inbox, message: string): Promise<boolean> {
   const asked = INTERRUPT.test(message) ? message.replace(INTERRUPT, '') : undefined
   const line: InboxLine = asked === undefined ? message : { interrupt: asked }
-  const lines = [...inbox.lines, JSON.stringify(line)]
+  const before = inbox.lines
+  const previous = inbox.interrupt
+  const pending = asked === undefined || previous === undefined ? asked : `${previous}\n\n${asked}`
+  const lines = [...before, JSON.stringify(line)]
   inbox.lines = lines
-  await $.fs.write(inbox.path, lines.map((line) => `${line}\n`).join(''))
-  if (asked === undefined) return false
-  inbox.interrupt = inbox.interrupt === undefined ? asked : `${inbox.interrupt}\n\n${asked}`
-  return true
+  if (asked !== undefined) inbox.interrupt = pending
+  try {
+    await $.fs.write(inbox.path, lines.map((line) => `${line}\n`).join(''))
+  } catch (error) {
+    if (inbox.lines === lines) {
+      inbox.lines = before
+      if (asked !== undefined && inbox.interrupt === pending) inbox.interrupt = previous
+    }
+    throw error
+  }
+  return asked !== undefined
 }
 
 export function typed(content: readonly unknown[]): string {

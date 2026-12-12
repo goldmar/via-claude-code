@@ -44,6 +44,7 @@ type RunState = {
   answeredBy: string
   readonly notices: string[]
   error: string
+  cancelled?: true
   lost: boolean
   steered: number
   readonly compacting: Set<string>
@@ -83,6 +84,7 @@ function take(s: RunState, c: Context, event: Norm): (TurnStepChunk | Mark)[] {
     case 'usage':
       Object.assign(s.last, event.usage)
       s.error = ''
+      s.cancelled = undefined
       return []
     case 'steered':
       s.steered += 1
@@ -111,6 +113,10 @@ function take(s: RunState, c: Context, event: Norm): (TurnStepChunk | Mark)[] {
       return []
     case 'unfinished':
       s.error = `${c.adapter.name} did not finish: ${event.why}.`
+      return []
+    case 'cancelled':
+      s.cancelled = true
+      s.error = `${c.adapter.name} did not finish: its turn was cancelled.`
       return []
     case 'lost':
       s.lost = true
@@ -413,7 +419,7 @@ export async function* run(
 
   if (stopped === 'abort') return { aborted: true, signed: '', usage: null, block: s.writer.index }
 
-  if (inbox?.interrupt !== undefined && failure && stopped === undefined) {
+  if (inbox?.interrupt !== undefined && failure && stopped === undefined && !s.cancelled) {
     yield s.writer.say('\n▸ interrupted\n')
     return {
       aborted: false,

@@ -1,4 +1,4 @@
-import type { EngineInterface, StreamHook, TurnStepChunk, TurnStepResult } from 'claude-code'
+import type { EngineInterface, StreamHook, Timer, TurnStepChunk, TurnStepResult } from 'claude-code'
 import type { Choice } from '../types'
 import { endJob, type Job, type Mark, pump } from './acp/steps'
 import type { Adapter, Mode } from './adapter'
@@ -21,6 +21,31 @@ type StepHook = StreamHook<'turn.step'>
 type Engine = Parameters<StepHook>[0]
 type Step = Parameters<StepHook>[1]
 
+async function waitForStart(w: World, $: Engine, agentId: string, harness: string): Promise<boolean> {
+  const known = w.records.has(agentId)
+  const sameHarness = [...w.starting].filter(([, start]) => start.harness === harness)
+  const resumes = sameHarness.filter(([, start]) => start.resumeId === agentId)
+  const pending = resumes.length > 0 || known ? resumes : sameHarness.filter(([, start]) => start.resumeId === undefined)
+  if (pending.length === 0) return true
+  let timer: Timer | undefined
+  try {
+    return await new Promise<boolean>((resolve) => {
+      timer = $.clock.after(2_000, () => {
+        for (const [, start] of pending) start.skipped.add(agentId)
+        resolve(false)
+      })
+      const checked = pending.map(async ([start]) => {
+        const matched = (await start) === agentId
+        if (resumes.length === 0 && matched) resolve(true)
+        return matched
+      })
+      void Promise.all(checked).then((matched) => resolve(resumes.length === 0 || matched.every(Boolean)))
+    })
+  } finally {
+    timer?.cancel()
+  }
+}
+
 export async function adapterOf(w: World, $: Engine, agentId: string): Promise<Adapter | undefined> {
   if (w.others.has(agentId)) return undefined
   const record = await recordOf(w, $, agentId)
@@ -30,8 +55,7 @@ export async function adapterOf(w: World, $: Engine, agentId: string): Promise<A
   if (agent === undefined) return undefined
   const [plugin, name = ''] = agent.type.split(':')
   const adapter = plugin === $.plugin.name ? w.adapters.get(name) : undefined
-  if (adapter) w.records.set(agentId, { harness: adapter.name, handback: false, mode: 'plan', rebuilt: true })
-  else w.others.add(agentId)
+  if (!adapter) w.others.add(agentId)
   return adapter
 }
 
@@ -145,12 +169,7 @@ export async function* turnStep(w: World, $: Engine, e: Step, next: Parameters<S
   const agentId = e.agentId
   if (agentId === undefined) return yield* next(e)
   const adapter = await adapterOf(w, $, agentId)
-  const record = w.records.get(agentId)
-  if (adapter === undefined || record === undefined) return yield* next(e)
-  if (record.nested) {
-    if (!w.nested.has(agentId)) return yield* replay(w, $, e, agentId, adapter, record)
-    return yield* nestedStep(w, $, e, agentId, adapter, record, next.signal)
-  }
+  if (adapter === undefined) return yield* next(e)
   const turn = w.turns.get(e.turnId)
   if (turn?.failure !== undefined) {
     const chunks: TurnStepChunk[] = [
@@ -158,6 +177,24 @@ export async function* turnStep(w: World, $: Engine, e: Step, next: Parameters<S
       { kind: 'stop', stopReason: null, usage: null },
     ]
     return yield* respond(e, chunks, turn.failure)
+  }
+  if (!(await waitForStart(w, $, agentId, adapter.name))) {
+    const failure = `via could not confirm the permission record before starting ${adapter.name}. The prompt was not sent.`
+    w.seeds.delete(agentId)
+    if (turn) {
+      turn.failure = failure
+      turn.done = true
+    }
+    return yield* respond(e, textChunks(failure), failure)
+  }
+  let record = w.records.get(agentId)
+  if (record === undefined) {
+    record = { harness: adapter.name, handback: false, mode: 'plan', rebuilt: true }
+    w.records.set(agentId, record)
+  }
+  if (record.nested) {
+    if (!w.nested.has(agentId)) return yield* replay(w, $, e, agentId, adapter, record)
+    return yield* nestedStep(w, $, e, agentId, adapter, record, next.signal)
   }
   if (turn?.wake) return yield* respond(e, textChunks(record.report ?? ''), record.report ?? '')
   const job = w.jobs.get(agentId)
@@ -167,6 +204,9 @@ export async function* turnStep(w: World, $: Engine, e: Step, next: Parameters<S
   }
   if (turn === undefined) return yield* replay(w, $, e, agentId, adapter, record)
   if (turn.done) return yield* replay(w, $, e, agentId, adapter, record, true)
+  turn.prompt ||= w.seeds.get(agentId) ?? ''
+  w.seeds.delete(agentId)
+  if (!turn.prompt) return yield* replay(w, $, e, agentId, adapter, record)
   const started = yield* begin(w, adapter, $, e, agentId, record, turn)
   if ('answer' in started) return started
   w.jobs.set(agentId, started)

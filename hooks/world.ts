@@ -6,6 +6,7 @@ import type { Records } from './record'
 import type { Asking, Handed, Inbox } from './steer'
 
 export type Turn = { prompt: string; done?: true; wake?: true; failure?: string }
+type StartingAgent = { harness: string; resumeId?: string; skipped: Set<string> }
 
 export type World = Steps<Handed> &
   Children &
@@ -18,6 +19,7 @@ export type World = Steps<Handed> &
     timeoutMinutes: number
     turns: Map<string, Turn>
     seeds: Map<string, string>
+    starting: Map<Promise<string | undefined>, StartingAgent>
     others: Set<string>
     inboxes: Map<string, Inbox>
   }

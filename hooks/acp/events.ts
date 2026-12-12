@@ -393,7 +393,7 @@ export function relayEvents(from = 'the agent'): (line: string) => Norm[] {
         const why = unfinished(e.stopReason)
         return [
           { k: 'usage', usage: { input: own.context(), cacheRead: 0, cacheWrite: 0, output } },
-          ...(why ? [{ k: 'unfinished', why } as const] : []),
+          ...(e.stopReason === 'cancelled' ? [{ k: 'cancelled' } as const] : why ? [{ k: 'unfinished', why } as const] : []),
         ]
       }
       case 'session_lost':

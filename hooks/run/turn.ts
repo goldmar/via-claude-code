@@ -94,7 +94,7 @@ async function* nestedStep(turned: Turned, $: Engine, signal: AbortSignal): Asyn
     )
     w.jobs.set(agentId, job)
   }
-  const result = yield* pump(w, { job, e, signal, wait: joining($, agentId, job.turnId) })
+  const result = yield* pump(w, { job, e, signal, wait: joining($, agentId, job.turnId), now: nowOf($) })
   const final = jobResult(job)
   if (final?.answer) {
     const handedBack = final.toolUses.some((use) => use.name === HANDBACK_TOOL)
@@ -105,6 +105,10 @@ async function* nestedStep(turned: Turned, $: Engine, signal: AbortSignal): Asyn
 
 function joining($: Engine, agentId: string, turnId: string): () => Promise<void> {
   return () => $.viaSteps.wait({ agentId, turnId })
+}
+
+function nowOf($: Engine): () => Promise<number> {
+  return () => Promise.resolve($.clock.now())
 }
 
 export async function* turnStep(world: World, $: Engine, event: Step, next: Parameters<StepHook>[2]) {
@@ -124,7 +128,7 @@ export async function* turnStep(world: World, $: Engine, event: Step, next: Para
   const job = world.jobs.get(agentId)
   if (job !== undefined) {
     if (job.turnId === event.turnId)
-      return yield* pump(world, { job, e: event, signal: next.signal, wait: joining($, agentId, event.turnId) })
+      return yield* pump(world, { job, e: event, signal: next.signal, wait: joining($, agentId, event.turnId), now: nowOf($) })
     endJob(world, agentId)
   }
   return yield* freshStep(turned, $, turn, next.signal)
@@ -138,7 +142,7 @@ async function* freshStep(turned: Turned, $: Engine, turn: Turn | undefined, sig
   const begun = yield* begin(turned, $, turn)
   if ('answer' in begun) return begun
   world.jobs.set(agentId, begun)
-  return yield* pump(world, { job: begun, e: event, signal, wait: joining($, agentId, event.turnId) })
+  return yield* pump(world, { job: begun, e: event, signal, wait: joining($, agentId, event.turnId), now: nowOf($) })
 }
 
 async function* finish(turned: Turned, $: Engine, turn: Turn, text: string): AsyncGenerator<TurnStepChunk, TurnStepResult> {

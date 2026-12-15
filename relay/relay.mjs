@@ -11,7 +11,7 @@ import { appendFileSync, existsSync, mkdirSync as mkdirSync2, readFileSync as re
 import { dirname } from "node:path";
 import { Readable, Writable } from "node:stream";
 
-// node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/core/jsonrpc.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/core/jsonrpc.js
 var CANCEL_REQUEST_METHOD = "$/cancel_request";
 function treatSessionNotFoundAsSuccess(method, response, success) {
   if (method !== "session/close" && method !== "session/delete") {
@@ -962,7 +962,7 @@ function protocolErrorResponse(error2) {
   };
 }
 
-// node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/core/stream-limits.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/core/stream-limits.js
 var DEFAULT_MAX_MESSAGE_BYTES = 32 * 1024 * 1024;
 var MessageTooLargeError = class extends Error {
   maxMessageBytes;
@@ -1021,7 +1021,7 @@ var MessageBuffer = class {
   }
 };
 
-// node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/core/line-buffer.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/core/line-buffer.js
 var newline = 10;
 var carriageReturn = 13;
 var LineBuffer = class {
@@ -1108,7 +1108,7 @@ function stripCarriageReturn(line) {
   return line[line.byteLength - 1] === carriageReturn ? line.subarray(0, -1) : line;
 }
 
-// node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/core/stream.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/core/stream.js
 function failureAfterQueued() {
   let waiting;
   return {
@@ -1238,7 +1238,7 @@ function ndJsonStream(output, input, options = {}) {
   return { readable, writable };
 }
 
-// node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/v1/unstable/schema/index.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/v1/unstable/schema/index.js
 var AGENT_METHODS = {
   initialize: "initialize",
   authenticate: "authenticate",
@@ -1288,7 +1288,7 @@ var PROTOCOL_METHODS = {
 };
 var PROTOCOL_VERSION = 1;
 
-// node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/util.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/util.js
 var util_exports = {};
 __export(util_exports, {
   BIGINT_FORMAT_RANGES: () => BIGINT_FORMAT_RANGES,
@@ -2144,7 +2144,7 @@ function constantCatch(value) {
   return fn;
 }
 
-// node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/core.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/core.js
 var _a;
 var NEVER = /* @__PURE__ */ Object.freeze({
   status: "aborted"
@@ -2265,7 +2265,7 @@ function config(newConfig) {
   return globalConfig;
 }
 
-// node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/errors.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/errors.js
 function _getMessage() {
   const internals = this._zod;
   internals.message ?? (internals.message = JSON.stringify(internals.def, jsonStringifyReplacer, 2));
@@ -2380,7 +2380,7 @@ function formatError(error2, mapper = (issue2) => issue2.message) {
   return fieldErrors;
 }
 
-// node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/parse.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/parse.js
 function finalizeParams(callee, params) {
   return { callee: params?.callee ?? callee, Err: params?.Err };
 }
@@ -2528,7 +2528,7 @@ var _safeDecodeAsync = (_Err) => async (schema, value, _ctx) => {
   return _safeParseAsync(_Err)(schema, value, _ctx);
 };
 
-// node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/regexes.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/regexes.js
 var cuid = /^[cC][0-9a-z]{6,}$/;
 var cuid2 = /^[0-9a-z]+$/;
 var ulid = /^[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}$/;
@@ -2587,7 +2587,7 @@ var _null = /^null$/i;
 var lowercase = /^[^A-Z]*$/;
 var uppercase = /^[^a-z]*$/;
 
-// node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/checks.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/checks.js
 var $ZodCheck = /* @__PURE__ */ $constructor("$ZodCheck", (inst, def) => {
   var _a3;
   inst._zod ?? (inst._zod = {});
@@ -2907,7 +2907,7 @@ var $ZodCheckOverwrite = /* @__PURE__ */ $constructor("$ZodCheckOverwrite", (ins
   };
 });
 
-// node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/doc.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/doc.js
 var Doc = class {
   constructor(args2 = [], closed = {}) {
     this.content = [];
@@ -2948,14 +2948,14 @@ ${content.join("\n")}
   }
 };
 
-// node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/versions.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/versions.js
 var version = {
   major: 4,
   minor: 6,
   patch: 7
 };
 
-// node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/schemas.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/schemas.js
 var $ZodType = /* @__PURE__ */ $constructor("$ZodType", (inst, def) => {
   var _a3;
   inst ?? (inst = {});
@@ -4622,7 +4622,7 @@ function handleRefineResult(result2, payload, input, inst) {
   }
 }
 
-// node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/memoizer.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/memoizer.js
 var $ZodCyclicError = class extends Error {
   constructor() {
     super(`Cannot parse a reference cycle that closes through a transform`);
@@ -4896,7 +4896,7 @@ function isBackEdge(ctx, value) {
   return backEdges !== void 0 && isRef(value) && backEdges.has(value);
 }
 
-// node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/locales/en.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/locales/en.js
 var error = () => {
   const Sizable = {
     string: { unit: "characters", verb: "to have" },
@@ -5021,7 +5021,7 @@ function en_default() {
   };
 }
 
-// node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/registries.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/registries.js
 var _a2;
 var $ZodRegistry = class {
   constructor() {
@@ -5069,7 +5069,7 @@ function registry() {
 (_a2 = globalThis).__zod_globalRegistry ?? (_a2.__zod_globalRegistry = registry());
 var globalRegistry = globalThis.__zod_globalRegistry;
 
-// node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/api.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/api.js
 function snapshotChecks(def) {
   if (def.checks)
     def.checks = [...def.checks];
@@ -5584,7 +5584,7 @@ function _check(fn, params) {
   return ch;
 }
 
-// node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/to-json-schema.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/to-json-schema.js
 function assignProps(target, ...sources) {
   for (const source of sources) {
     for (const key of Reflect.ownKeys(source)) {
@@ -6114,7 +6114,7 @@ var createStandardJSONSchemaMethod = (schema, io, processors = {}) => (params) =
   return finalize(ctx, schema);
 };
 
-// node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/json-schema-processors.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/core/json-schema-processors.js
 var narrowMin = (agg, key, value) => {
   if (agg[key] === void 0 || value > agg[key])
     agg[key] = value;
@@ -6652,7 +6652,7 @@ var optionalProcessor = (schema, ctx, _json, params) => {
   seen.ref = def.innerType;
 };
 
-// node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/classic/errors.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/classic/errors.js
 var _installedErrorProtos = /* @__PURE__ */ new WeakSet([Object.prototype, Error.prototype]);
 function _lazyMethod(proto, key, make) {
   Object.defineProperty(proto, key, {
@@ -6697,7 +6697,7 @@ var ZodRealError = /* @__PURE__ */ $constructor("ZodError", initializer2, void 0
   Parent: Error
 });
 
-// node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/classic/parse.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/classic/parse.js
 var parse = /* @__PURE__ */ _parse(ZodRealError);
 var parseAsync = /* @__PURE__ */ _parseAsync(ZodRealError);
 var safeParse = /* @__PURE__ */ _safeParse(ZodRealError);
@@ -6711,7 +6711,7 @@ var safeDecode = /* @__PURE__ */ _safeDecode(ZodRealError);
 var safeEncodeAsync = /* @__PURE__ */ _safeEncodeAsync(ZodRealError);
 var safeDecodeAsync = /* @__PURE__ */ _safeDecodeAsync(ZodRealError);
 
-// node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/classic/schemas.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/classic/schemas.js
 function _ensureDefaultLocale() {
   if (!globalConfig.localeError)
     config(en_default());
@@ -7655,7 +7655,7 @@ function preprocess(fn, schema) {
   });
 }
 
-// node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/classic/iso.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/zod@4.6.7/node_modules/zod/v4/classic/iso.js
 var iso_exports = {};
 __export(iso_exports, {
   ZodISODate: () => ZodISODate,
@@ -7680,7 +7680,7 @@ function duration2(params) {
   return _isoDuration(ZodISODuration, params);
 }
 
-// node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/core/schema-deserialize.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/core/schema-deserialize.js
 var skippedItem = /* @__PURE__ */ Symbol("skippedItem");
 function parseNested(schema, value, context) {
   const result2 = schema["~standard"].validate(value);
@@ -7877,7 +7877,7 @@ function exactlyOneByRequiredKeys(options, requiredKeys) {
   });
 }
 
-// node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/v1/unstable/schema/zod.gen.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/v1/unstable/schema/zod.gen.js
 var zRequestId = union([wideInt(), string2()]).nullable();
 var zSessionId = string2();
 var zWriteTextFileRequest = object({
@@ -9654,7 +9654,7 @@ var zProxyNotification = object({
   params: zProxySuccessorNotification.nullish()
 });
 
-// node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/core/app-handlers.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/core/app-handlers.js
 function parseParams(parser, params) {
   if (!parser) {
     return params;
@@ -9722,10 +9722,10 @@ function registerAppNotification(builder, spec, context, handler) {
   }
 }
 
-// node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/core/connection-access.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/core/connection-access.js
 var connectionContextOf = /* @__PURE__ */ Symbol("connectionContextOf");
 
-// node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/v1/bindings.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/v1/bindings.js
 var initializedConnections = /* @__PURE__ */ new WeakSet();
 function agentInitializationGate(enabled) {
   return {
@@ -10689,7 +10689,7 @@ var TerminalHandle = class _TerminalHandle {
   }
 };
 
-// node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/v1/methods.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/v1/methods.js
 var methods = {
   agent: {
     initialize: AGENT_METHODS.initialize,
@@ -10764,7 +10764,7 @@ var methods = {
   }
 };
 
-// node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/v1/acp.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/v1/acp.js
 function ndJsonStream2(output, input, options) {
   return ndJsonStream(output, input, options);
 }
@@ -11440,7 +11440,7 @@ var connectV1 = async (shell) => {
 // relay/src/client-v2.mts
 import { readFileSync } from "node:fs";
 
-// node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/v2/unstable/schema/index.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/v2/unstable/schema/index.js
 var AGENT_METHODS2 = {
   initialize: "initialize",
   auth_login: "auth/login",
@@ -11483,7 +11483,7 @@ var PROTOCOL_METHODS2 = {
 };
 var PROTOCOL_VERSION2 = 2;
 
-// node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/v2/unstable/schema/zod.gen.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/v2/unstable/schema/zod.gen.js
 var zRequestId2 = union([wideInt(), string2()]);
 var zSessionId2 = string2();
 var zToolCallId2 = string2();
@@ -13419,7 +13419,7 @@ var zProxyNotification2 = object({
   params: zProxySuccessorNotification2.nullish()
 });
 
-// node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/v2/unstable/schema/guards.gen.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/v2/unstable/schema/guards.gen.js
 function tagOf(value, key) {
   return typeof value === "object" && value !== null ? value[key] : void 0;
 }
@@ -13899,7 +13899,7 @@ var SessionUpdate = {
   }
 };
 
-// node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/v2/bindings.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/v2/bindings.js
 function emptyObjectResponse2(response) {
   return response ?? {};
 }
@@ -15377,7 +15377,7 @@ var ClientApp2 = class {
   }
 };
 
-// node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/v2/methods.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/v2/methods.js
 var methods2 = {
   agent: {
     initialize: AGENT_METHODS2.initialize,
@@ -15445,7 +15445,7 @@ var methods2 = {
   }
 };
 
-// node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/v2/acp.js
+// ../../via-claude-code-candidate-0.12.6/node_modules/.pnpm/@agentclientprotocol+sdk@2.15.0_zod@4.6.7/node_modules/@agentclientprotocol/sdk/dist/v2/acp.js
 function ndJsonStream3(output, input, options) {
   return ndJsonStream(output, input, options);
 }
@@ -15523,10 +15523,20 @@ var newState = () => ({
   finish: () => {
   },
   queue: [],
-  images: false
+  images: false,
+  refused: [],
+  goneOn: 0
 });
+var MAX_GO_ONS = 3;
+var goesOn = (st, stopReason) => stopReason === "cancelled" && st.refused.length > 0 && st.goneOn < MAX_GO_ONS && st.interrupt === void 0;
+var heldBack = (st, notification) => {
+  const { update } = notification;
+  if (notification.sessionId !== st.sessionId || !st.working) return false;
+  return SessionUpdate.isStateUpdate(update) && StateUpdate.isIdle(update) && goesOn(st, update.stopReason);
+};
 var cancelling = (st) => {
   for (const sent of st.inFlight) sent.cancelled = true;
+  st.refused.length = 0;
 };
 var markVersion = (st, message) => {
   if (st.spokeV1 !== void 0 || !("result" in message)) return;
@@ -15580,7 +15590,8 @@ var trackState = (st, update) => {
   }
 };
 var onUpdate2 = (shell, st, notification) => {
-  shell.out(st.sentPrompt ? { ...notification, update: shell.savedUpdate(notification.update) } : notification);
+  if (!heldBack(st, notification))
+    shell.out(st.sentPrompt ? { ...notification, update: shell.savedUpdate(notification.update) } : notification);
   if (notification.sessionId !== st.sessionId) return;
   trackUserMessage(st, notification.update);
   trackToolCall(shell, notification.sessionId, notification.update);
@@ -15598,9 +15609,10 @@ var failedPrompt2 = (link, error2) => {
   });
   return link.shell.end(message);
 };
-var send = (link, text) => {
+var send = (link, text, steered = true) => {
   const { ctx, shell, st, id } = link;
-  shell.out({ relay: "steered" });
+  if (steered) shell.out({ relay: "steered" });
+  st.refused.length = 0;
   st.sentPrompt = true;
   st.latest = void 0;
   const sent = { cancelled: false };
@@ -15645,6 +15657,11 @@ var interruptThenSend = (link, idle) => {
     send(link, text);
   });
 };
+var goOn = (refused2) => [
+  `Your request to go past your sandbox was refused: ${refused2.join("; ")}.`,
+  "No one can approve such a request in this run, so each one is refused and ends your turn.",
+  "Do not ask for it again. Go on with the task within your sandbox, and give your full final answer; if the task needs what was refused, say so in that answer."
+].join(" ");
 var checkSettled = (link) => {
   const { st } = link;
   if (st.latest === void 0 || st.inFlight.size > 0 || st.openQuestions > 0) return;
@@ -15655,6 +15672,11 @@ var checkSettled = (link) => {
   const next = st.queue.shift();
   if (next !== void 0) {
     send(link, next);
+    return;
+  }
+  if (goesOn(st, st.latest.stopReason)) {
+    st.goneOn += 1;
+    send(link, goOn(st.refused), false);
     return;
   }
   const last = st.latest;
@@ -15788,9 +15810,17 @@ var elicitOpen = async (shell, st, request, signal) => {
     setImmediate(() => st.check());
   }
 };
+var askPermission = async (shell, st, request) => {
+  const call = asked(request);
+  const picked = await shell.ask(call, request.options);
+  const chosen = picked.outcome.outcome === "selected" ? picked.outcome.optionId : void 0;
+  const allowed = request.options.some((option) => option.optionId === chosen && option.kind.startsWith("allow"));
+  if (shell.refusesAsks && !allowed) st.refused.push(call.title || call.fallbackTitle || "a permission request");
+  return picked;
+};
 var connectV2 = async (shell) => {
   const st = newState();
-  const ended = await client2({ name: "via" }).onRequest(methods2.client.session.requestPermission, (ctx) => shell.ask(asked(ctx.params), ctx.params.options)).onRequest(methods2.client.elicitation.create, (ctx) => elicitOpen(shell, st, ctx.params, ctx.signal)).onNotification(methods2.client.session.update, (ctx) => onUpdate2(shell, st, ctx.params)).connectWith(watchedStream(shell, st), (ctx) => drive2(ctx, shell, st));
+  const ended = await client2({ name: "via" }).onRequest(methods2.client.session.requestPermission, (ctx) => askPermission(shell, st, ctx.params)).onRequest(methods2.client.elicitation.create, (ctx) => elicitOpen(shell, st, ctx.params, ctx.signal)).onNotification(methods2.client.session.update, (ctx) => onUpdate2(shell, st, ctx.params)).connectWith(watchedStream(shell, st), (ctx) => drive2(ctx, shell, st));
   const stopReason = ended?.stopReason ?? null;
   return { stopReason: typeof stopReason === "string" ? stopReason : null, failed: stopReason === "error" };
 };
@@ -16119,9 +16149,10 @@ var dialogOf = (toolCallId, raw) => {
   const message = said.length > 500 ? `${said.slice(0, 500).join("")}\u2026` : said.join("");
   return { dialog: raw.method, ...message ? { message } : {} };
 };
+var refusesAsks = policy === "deny" || policy === "ask" && !env.RELAY_INBOX;
 var ask = (call, options) => {
   if (policy === "allow") return choose(options, "allow_once");
-  if (policy === "deny" || !env.RELAY_INBOX) return choose(options, "reject_once");
+  if (refusesAsks) return choose(options, "reject_once");
   const id = `${RUN}-${++asks}`;
   const known = call.sessionId === void 0 ? void 0 : toolCalls.known(call.sessionId, call.toolCallId);
   const raw = call.rawInput ?? known?.rawInput;
@@ -16164,6 +16195,7 @@ var result = await (env.RELAY_ACP === "2" ? connectV2 : connectV1)({
   savedUpdate: (update) => savedUpdate(saver, update),
   rememberToolCall: (sessionId, call) => toolCalls.remember(sessionId, call),
   ask,
+  refusesAsks,
   elicit,
   listen,
   onCancel: (next) => {

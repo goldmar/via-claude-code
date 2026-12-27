@@ -1,16 +1,14 @@
 import type * as acp from '@agentclientprotocol/sdk/unstable'
-import type { Shell } from './relay.mts'
+import type { RelayLineOf } from '../../hooks/harness/core/wire-relay.ts'
+import { env } from './env.mts'
+import { currentModel } from './options.mts'
+import type { Shell } from './shell.mts'
 
-export type Banner = { readonly text: string; seen: string }
+type Banner = { readonly text: string; seen: string }
 export type Banners = Map<string, Banner>
 
 const startupInfoOf = (opened: unknown): string | undefined => {
-  if (typeof opened !== 'object' || opened === null) return undefined
-  const meta = (opened as { _meta?: unknown })._meta
-  if (typeof meta !== 'object' || meta === null) return undefined
-  const piAcp = (meta as { piAcp?: unknown }).piAcp
-  if (typeof piAcp !== 'object' || piAcp === null) return undefined
-  const startupInfo = (piAcp as { startupInfo?: unknown }).startupInfo
+  const startupInfo = (opened as { _meta?: { piAcp?: { startupInfo?: unknown } | null } | null } | null)?._meta?.piAcp?.startupInfo
   return typeof startupInfo === 'string' && startupInfo ? startupInfo : undefined
 }
 
@@ -33,11 +31,26 @@ export const dropBanner = (banners: Banners, notification: acp.SessionNotificati
   return true
 }
 
+type Announced = {
+  readonly sessionId: string
+  readonly setTitle: ((title: string) => Promise<unknown>) | undefined
+  readonly model: object | undefined
+}
+
+export const announce = async (shell: Shell, { sessionId, setTitle, model }: Announced): Promise<void> => {
+  shell.out({ relay: 'session', sessionId, cwd: shell.cwd })
+  const title = env.RELAY_TITLE?.trim()
+  if (title && setTitle) await setTitle(title).catch(() => {})
+  const name = currentModel(model)
+  if (name !== undefined) shell.out({ relay: 'model', name })
+}
+
 const JSON_RPC_INTERNAL_ERROR = -32603
 const SESSION_NOT_FOUND = -32002
+const AUTH_REQUIRED = -32000
 type Offers = { readonly archive?: unknown; readonly delete?: unknown } | null | undefined
 
-export const pause = (ms: number): Promise<unknown> => new Promise((resolve) => setTimeout(resolve, ms))
+export { setTimeout as pause } from 'node:timers/promises'
 
 export const codeOf = (error: unknown): unknown => (error as { code?: unknown } | null | undefined)?.code
 
@@ -70,6 +83,34 @@ export const forgetSession = async (
   return shell.stop(0)
 }
 
+export const forkOf = (shell: Shell, offered: { readonly fork?: unknown } | null | undefined): string | undefined => {
+  const source = env.RELAY_SESSION ? undefined : env.RELAY_FORK
+  if (source && !offered?.fork) return shell.fail('the agent offers no way to fork a session')
+  const folder = env.RELAY_FORK_FOLDER
+  if (source && folder && folder !== shell.cwd)
+    return shell.fail(
+      `this harness runs a fork in the folder of the agent it copies, ${folder}, not ${shell.cwd}: start a new agent here without the fork line`,
+    )
+  return source
+}
+
+export const NO_QUOTA = 'the agent reports no quota over ACP'
+
+export const reportQuota = async (
+  shell: Shell,
+  ask: () => Promise<{ pools: RelayLineOf<'quota'>['pools'] }>,
+  open: () => Promise<unknown>,
+): Promise<void> => {
+  const read = () => ask().catch((error: unknown) => shell.fail(`could not read the quota: ${shell.reason(error)}`))
+  let { pools } = await read()
+  if (pools.length === 0 && shell.quota === 'session') {
+    await openSession(shell, undefined, { resume: open, create: open })
+    ;({ pools } = await read())
+  }
+  shell.out({ relay: 'quota', pools })
+  return shell.stop(0)
+}
+
 const lostSession = (shell: Shell, error: unknown): never => {
   const message = shell.reason(error)
   const rawData = (error as { data?: unknown } | null | undefined)?.data
@@ -81,9 +122,38 @@ const lostSession = (shell: Shell, error: unknown): never => {
   return process.exit(1)
 }
 
+export type Opening<Resumed, Created> = {
+  readonly resume: (sessionId: string) => Promise<Resumed>
+  readonly create: () => Promise<Created>
+  readonly signIn?: () => Promise<unknown>
+}
+
 export const openSession = async <Resumed, Created>(
   shell: Shell,
   resume: string | undefined,
-  resumeIt: (sessionId: string) => Promise<Resumed>,
-  create: () => Promise<Created>,
-): Promise<Resumed | Created> => (resume ? await resumeIt(resume).catch((error: unknown) => lostSession(shell, error)) : await create())
+  opening: Opening<Resumed, Created>,
+): Promise<Resumed | Created> => {
+  const open = () => (resume ? opening.resume(resume) : opening.create())
+  const refused = (error: unknown): never =>
+    signedOut(error)
+      ? notSignedIn(shell, error)
+      : resume
+        ? lostSession(shell, error)
+        : shell.fail(`could not ${env.RELAY_FORK ? 'fork the' : 'start a'} session: ${shell.reason(error)}`)
+  const { signIn } = opening
+  return await open().catch(async (error: unknown) => {
+    if (!signIn || !signedOut(error)) return refused(error)
+    await signIn().catch((failed: unknown) => notSignedIn(shell, failed))
+    return await open().catch(refused)
+  })
+}
+
+export const signedOut = (error: unknown) =>
+  codeOf(error) === AUTH_REQUIRED && /auth/i.test(String((error as { message?: unknown } | null | undefined)?.message ?? ''))
+
+export const notSignedIn = (shell: Shell, error: unknown): never => {
+  const how = env.RELAY_LOGIN ? `run \`${env.RELAY_LOGIN}\` where it runs` : "sign in with the harness's own CLI"
+  const message = `the agent is not signed in (${shell.reason(error)}): ${how}, then try again.`
+  shell.out({ relay: 'error', message })
+  return shell.end(message)
+}

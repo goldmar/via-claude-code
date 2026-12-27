@@ -1,80 +1,19 @@
 import type { AgentSpawnInput, AgentSpawnResult, EngineInterface, On, Register } from 'claude-code'
-import { createRecord, recordOf, updateRecord } from './agents/record'
-import { beginStart, endStart, type Start } from './agents/starting'
+import { type AgentRecord, createRecord, KEPT, recordOf, storedRecord, updateRecord } from './agents/record'
 import type { Adapter } from './harness/adapter'
+import { isModel, promptOf } from './harness/core/prompt'
 import { HARNESSES } from './harness/harnesses'
-import { isModel, promptOf } from './harness/prompt'
-import { woken } from './nested/core/children'
-import { steer, typed } from './questions/steer'
-import { onChecks, onLifecycle, onRender, onStarting, onTools, onTurnStep, sizeWindow } from './register-handlers'
+import { steer, takesNoMessages, typed } from './questions/steer'
+import { clearRaised, onChecks, onLifecycle, onRender, onStarting, onTools, onTurnStep, sizeWindow } from './register-handlers'
 import { CHILD_CALL } from './run/core/steps'
 import type { World } from './world'
 
-const SENT = 'The coordinator sent a message while you were working:\n'
-const ADDRESS = '\n\nAddress this before completing your current task.'
-function fromCoordinator(text: string): string | undefined {
-  if (!text.startsWith(SENT) || !text.endsWith(ADDRESS)) return undefined
-  return text.slice(SENT.length, -ADDRESS.length).trim()
-}
-const OPEN = '<teammate-message'
-const CLOSE = '</teammate-message>'
-const skipSpace = (text: string, from: number): number => {
-  let at = from
-  while (at < text.length && /\s/.test(text[at] as string)) at += 1
-  return at
-}
-
-const quoteAfter = (quote: string, character: string): string => {
-  if (quote) return character === quote ? '' : quote
-  return character === '"' || character === "'" ? character : ''
-}
-
-function tagEnd(text: string, from: number): number {
-  let quote = ''
-  let end = from
-  for (; end < text.length; end += 1) {
-    const character = text[end] as string
-    if (!quote && character === '>') break
-    quote = quoteAfter(quote, character)
-  }
-  return end
-}
-
-const trimmedBody = (body: string): string => body.replace(/^\r?\n/, '').replace(/\r?\n$/, '')
-
-function messageAt(text: string, at: number): { body: string; next: number } | undefined {
-  if (!text.startsWith(OPEN, at) || !/[\s>]/.test(text[at + OPEN.length] ?? '')) return undefined
-  const end = tagEnd(text, at + OPEN.length)
-  const close = text.indexOf(CLOSE, end + 1)
-  if (end >= text.length || close < 0) return undefined
-  return { body: trimmedBody(text.slice(end + 1, close)), next: close + CLOSE.length }
-}
-
-function messagesIn(text: string): string[] | undefined {
-  const inner: string[] = []
-  let at = skipSpace(text, 0)
-  while (at < text.length) {
-    const taken = messageAt(text, at)
-    if (taken === undefined) return undefined
-    inner.push(taken.body)
-    at = skipSpace(text, taken.next)
-  }
-  return inner
-}
-
-export function unwrapped(text: string): string {
-  const sent = fromCoordinator(text)
-  if (sent !== undefined) return sent
-  const inner = messagesIn(text)
-  return inner !== undefined && inner.length > 0 ? inner.join('\n\n') : text
-}
-
 const STEP = 'mcp__plugin_via_step__step'
 
-function choiceOf(world: World, adapter: Adapter, prompt: string): { model?: string; thinking?: string } {
-  const asked = promptOf(unwrapped(prompt), adapter)
+function choiceOf(world: World, adapter: Adapter, prompt: string): { model?: string } {
+  const asked = promptOf(prompt, adapter)
   const fallback = adapter.defaultModel && isModel(world.defaultModel) ? world.defaultModel : undefined
-  return { model: asked.model ?? fallback, thinking: asked.thinking }
+  return { model: asked.model ?? fallback }
 }
 
 function handsBack(event: { permissionMode?: string; isTeammate?: boolean; workflow?: unknown; fork?: boolean }): boolean {
@@ -85,13 +24,11 @@ type Spawn = {
   world: World
   e: AgentSpawnInput
   next: (event: AgentSpawnInput) => Promise<AgentSpawnResult>
-  start: Start
 }
 
-type Host = Pick<EngineInterface, 'plugin' | 'session' | 'store' | 'ui'>
+type Host = Pick<EngineInterface, 'clock' | 'plugin' | 'session' | 'store' | 'ui'>
 
-async function spawnedChild(spawn: Spawn, $: Host, adapter: Adapter, key: string): Promise<AgentSpawnResult> {
-  const { world, e, next } = spawn
+async function spawnedChild({ world, e, next }: Spawn, $: Host, adapter: Adapter, key: string): Promise<AgentSpawnResult> {
   world.spawns.delete(e.tool_use_id)
   if (!e.background) {
     const channel = world.channels.get(key)
@@ -101,7 +38,6 @@ async function spawnedChild(spawn: Spawn, $: Host, adapter: Adapter, key: string
   const model = world.channels.get(key)?.model
   const started = await next({ ...e, model: model ?? adapter.name, ...(model ? { description: `${e.description} · ${model}` } : {}) })
   if (started.agentId) {
-    spawn.start.entry.agentId = started.agentId
     world.nested.set(started.agentId, key)
     world.background.add(started.agentId)
     await createRecord(world, $, started.agentId, {
@@ -111,13 +47,11 @@ async function spawnedChild(spawn: Spawn, $: Host, adapter: Adapter, key: string
       mode: e.permissionMode ?? 'default',
       description: e.description,
     })
-    spawn.start.publish(started.agentId)
   }
   return started
 }
 
-async function keepSpawn({ world, e, start }: Spawn, $: Host, adapter: Adapter, agentId: string): Promise<void> {
-  start.entry.agentId = agentId
+async function keepSpawn({ world, e }: Spawn, $: Host, adapter: Adapter, agentId: string): Promise<void> {
   if (e.background) world.background.add(agentId)
   else world.background.delete(agentId)
   const terms = { harness: adapter.name, handback: handsBack(e), mode: e.permissionMode ?? 'default' }
@@ -125,35 +59,76 @@ async function keepSpawn({ world, e, start }: Spawn, $: Host, adapter: Adapter, 
   const kept = await recordOf(world, $, agentId)
   if (kept !== undefined && !kept.rebuilt)
     await updateRecord(world, $, agentId, { ...terms, description: e.description || kept.description, cwd: kept.cwd ?? cwd })
-  else await createRecord(world, $, agentId, { ...terms, description: e.description, cwd })
-  if (!start.entry.skipped.has(agentId)) world.seeds.set(agentId, e.prompt)
-  start.publish(agentId)
+  else await createRecord(world, $, agentId, Object.assign(kept ?? {}, { ...terms, description: e.description, cwd, rebuilt: undefined }))
+  const session = await $.session.id().catch(() => undefined)
+  if (session !== undefined) world.started.set(agentId, { session, at: await $.clock.now() })
 }
 
-async function spawnedOwn(spawn: Spawn, $: Host, adapter: Adapter): Promise<AgentSpawnResult> {
-  const { world, e, next } = spawn
-  const choice = e.resume ? undefined : choiceOf(world, adapter, e.prompt)
-  const shown = choice && !e.workflow ? [choice.model, choice.thinking].filter(Boolean).join(' · ') : ''
-  const started = await next(
-    choice ? { ...e, model: choice.model ?? adapter.name, ...(shown ? { description: `${e.description} · ${shown}` } : {}) } : e,
+async function resumable(world: World, $: Host, agentId: string, harness: string): Promise<AgentRecord | string> {
+  const held = world.records.get(agentId)
+  if (held?.session) return held
+  await world.writing
+  const kept = await storedRecord($, agentId).catch((error: unknown) => String(error))
+  if (kept === 'forgotten')
+    return `This agent was forgotten in another Claude Code session, so its ${harness} session is gone. Start a new agent.`
+  if (typeof kept === 'string')
+    return `via can't resume this ${harness} agent: it could not read its record (${kept}). Start a new agent with the same prompt.`
+  if (kept === undefined)
+    return `via can't resume this ${harness} agent: it keeps only its last ${KEPT} agents, and this one's ${harness} session is gone. Start a new agent with the same prompt.`
+  return held && !held.rebuilt && !kept.session ? held : kept
+}
+
+async function resumeIn({ world, e }: Spawn, $: Host, adapter: Adapter): Promise<string | undefined> {
+  if (e.resume === undefined) return undefined
+  const resumed = await resumable(world, $, e.resume.agentId, adapter.name)
+  if (typeof resumed === 'string') return resumed
+  if (resumed.nested) return takesNoMessages(world, e.resume.agentId, adapter.name)
+  world.records.set(e.resume.agentId, { ...resumed, handback: handsBack(e), mode: e.permissionMode ?? 'default' })
+  return undefined
+}
+
+function waking(spawn: Spawn, adapter: Adapter | undefined, request: Spawn['e']): Promise<AgentSpawnResult> {
+  const { world, next } = spawn
+  const agentId = adapter && request.resume && request.prompt ? request.resume.agentId : undefined
+  if (agentId === undefined) return next(request)
+  world.waking.set(agentId, request.prompt)
+  return next(request).finally(() => world.waking.delete(agentId))
+}
+
+async function spawnedOwn(spawn: Spawn, $: Host, adapter: Adapter | undefined): Promise<AgentSpawnResult> {
+  const { world, e } = spawn
+  const choice = adapter && !e.resume ? choiceOf(world, adapter, e.prompt) : undefined
+  const shown = choice && !e.workflow ? [choice.model].filter(Boolean).join(' · ') : ''
+  const refused = adapter ? await resumeIn(spawn, $, adapter) : undefined
+  if (refused !== undefined) return { deny: refused }
+  const started = await waking(
+    spawn,
+    adapter,
+    adapter && choice ? { ...e, model: choice.model ?? adapter.name, ...(shown ? { description: `${e.description} · ${shown}` } : {}) } : e,
   )
-  if (started.agentId) await keepSpawn(spawn, $, adapter, started.agentId)
+  if (started.agentId && adapter) await keepSpawn(spawn, $, adapter, started.agentId)
   return started
 }
 
-type Spawning = Omit<Spawn, 'start'>
-
-async function spawned({ world, e, next }: Spawning, $: Host): Promise<AgentSpawnResult> {
+async function spawned(spawn: Spawn, $: Host): Promise<AgentSpawnResult> {
+  const { world, e } = spawn
   const [plugin, name = ''] = (e.subagentType ?? '').split(':')
   const adapter = plugin === $.plugin.name ? world.adapters.get(name) : undefined
-  if (adapter === undefined) return next(e)
-  const key = e.tool_use_id.startsWith(CHILD_CALL) ? world.spawns.get(e.tool_use_id) : undefined
-  const spawn: Spawn = { world, e, next, start: beginStart(world, adapter.name, e.resume?.agentId) }
+  const key = adapter && e.tool_use_id.startsWith(CHILD_CALL) ? world.spawns.get(e.tool_use_id) : undefined
+  if (adapter === undefined) return spawnedOwn(spawn, $, adapter)
+  const starting = { harness: adapter.name, mode: e.permissionMode ?? 'default', handback: handsBack(e) }
+  world.starting.push(starting)
   try {
     return await (key !== undefined ? spawnedChild(spawn, $, adapter, key) : spawnedOwn(spawn, $, adapter))
   } finally {
-    endStart(world, spawn.start)
+    world.starting.splice(world.starting.indexOf(starting), 1)
   }
+}
+
+function lost($: Pick<EngineInterface, 'ui'>, name: string, why: string): void {
+  const text = `Your message did not reach ${name}: ${why}. Type it again, or ask the main agent to send it with SendMessage.`
+  $.ui.toast(text, { timeoutMs: 15_000 })
+  $.ui.log(text)
 }
 
 function onAppend(on: On, world: World): void {
@@ -162,8 +137,8 @@ function onAppend(on: On, world: World): void {
     const theirs = event.origin.kind === 'composer' || event.origin.kind === 'bridge'
     if (inbox !== undefined && theirs && event.message.type === 'attachment' && event.message.name === 'queued_command') {
       const message = typed(event.message.content)
-      if (message)
-        await steer($, inbox, message).catch((err: unknown) => $.ui.log(`via could not pass your message to ${inbox.name}: ${String(err)}`))
+      if (!message) lost($, inbox.name, "via could not read it out of Claude Code's wrapper")
+      else if ((await steer($, inbox, message)) === 'undelivered') lost($, inbox.name, 'it had already finished')
     }
     return next(event)
   })
@@ -172,17 +147,17 @@ function onAppend(on: On, world: World): void {
 function onTurnStart(on: On, world: World): void {
   on('turn.start', async ($, event, next) => {
     if (event.agentId === undefined) {
-      await $.session
-        .model()
-        .then((main) => sizeWindow($, main))
-        .catch(() => undefined)
+      if (world.raiseContextWindow)
+        await $.session
+          .model()
+          .then((main) => sizeWindow($, main))
+          .catch(() => undefined)
+      else await clearRaised($).catch(() => undefined)
     } else {
-      const rest = woken(event.text, world.nested)
-      if (rest === '') {
-        world.turns.set(event.turnId, { prompt: '', wake: true })
-        return next(event)
-      }
-      world.turns.set(event.turnId, { prompt: unwrapped(rest ?? event.text) })
+      const sent = world.waking.get(event.agentId)
+      world.waking.delete(event.agentId)
+      const prompt = sent !== undefined && event.text.includes(sent) ? sent : event.text
+      if (prompt) world.turns.set(event.turnId, { prompt })
     }
     return next(event)
   })
@@ -193,15 +168,23 @@ export const register: Register = (on, options) => {
   const world: World = {
     adapters: new Map<string, Adapter>(HARNESSES.map((adapter) => [adapter.name, adapter])),
     defaultModel: typeof options.defaultModel === 'string' ? options.defaultModel.trim() : '',
-    latest: new Set(options.codexAcp === 'latest' ? ['codex'] : []),
+    latest: new Set(
+      (HARNESSES as readonly Adapter[]).flatMap(({ name, install }) =>
+        install?.latest && options[install.latest] === 'latest' ? [name] : [],
+      ),
+    ),
     timeoutMinutes: typeof asked === 'number' && Number.isFinite(asked) && asked > 0 ? asked : 30,
+    raiseContextWindow: options.raiseContextWindow === true,
+    peerMessages: options.peerMessages === true,
     turns: new Map(),
-    seeds: new Map(),
-    starting: new Set(),
+    starting: [],
     records: new Map(),
     installs: new Map(),
+    remotes: new Map(),
     others: new Set(),
+    started: new Map(),
     inboxes: new Map(),
+    waking: new Map(),
     channels: new Map(),
     nested: new Map(),
     parents: new Map(),
@@ -210,6 +193,8 @@ export const register: Register = (on, options) => {
     jobs: new Map(),
     calls: new Map(),
     handed: new Map(),
+    peers: new Map(),
+    stdins: new Map(),
     asking: new Map(),
     asked: 0,
     interactive: true,

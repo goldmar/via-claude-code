@@ -260,12 +260,25 @@ test("a root session's idle state ends the prompt with its usage, and says why w
   expect(parse(line({ sessionUpdate: 'state_update', state: 'running' }))).toEqual([])
   expect(parse(line({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn', usage }))).toEqual([
     { k: 'usage', usage: { input: 90, cacheRead: 0, cacheWrite: 0, output: 5 } },
+    { k: 'used', used: { input: 10, cacheRead: 0, cacheWrite: 0, output: 5 } },
   ])
   expect(parse(line({ sessionUpdate: 'state_update', state: 'running' }))).toEqual([])
   expect(parse(line({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'max_tokens' }))).toEqual([
     { k: 'usage', usage: { input: 90, cacheRead: 0, cacheWrite: 0, output: 0 } },
     { k: 'unfinished', why: 'its reply reached the output token limit' },
   ])
+})
+
+test('a usage whose input counts its cached tokens twice, or that leaves out its input or its total, is not taken as what the turn used', () => {
+  for (const given of [
+    { totalTokens: 105, inputTokens: 100, cachedReadTokens: 90, outputTokens: 5 },
+    { totalTokens: 105, outputTokens: 5 },
+    { inputTokens: 100, outputTokens: 5 },
+  ]) {
+    const parse = begin()
+    const norms = parse(line({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn', usage: given }))
+    expect(norms.map((n) => n.k)).toEqual(['usage'])
+  }
 })
 
 test('an idle state that stopped on an error gives the error after the usage', () => {
@@ -342,8 +355,6 @@ test("a subagent's model is read from its config option's configId and category"
 })
 
 const NOTHING: readonly Update[] = [
-  { sessionUpdate: 'user_message', messageId: 'u', content: [text('hi')] },
-  { sessionUpdate: 'user_message_chunk', messageId: 'u', content: text('hi') },
   { sessionUpdate: 'cursor_update', cursorId: 'c' },
   { sessionUpdate: 'replay_complete' },
   { sessionUpdate: 'prompt_suggestions_update', suggestions: [] },
@@ -355,6 +366,11 @@ for (const update of NOTHING) {
     expect(begin()(line(update))).toEqual([])
   })
 }
+
+test('a message the harness read is marked, without its text', () => {
+  expect(begin()(line({ sessionUpdate: 'user_message', messageId: 'u', content: [text('hi')] }))).toEqual([{ k: 'heard' }])
+  expect(begin()(line({ sessionUpdate: 'user_message_chunk', messageId: 'u', content: text('hi') }))).toEqual([{ k: 'heard' }])
+})
 
 test('a git patch drops its headers, and keeps in-hunk lines that start like them, across sections', () => {
   const parse = begin()
@@ -426,7 +442,10 @@ test("an ended call's terminals and chunks are let go, and a later update of it 
 test('a repeated idle state is a snapshot, not another end; running or requires_action starts the next', () => {
   const parse = begin()
   parse(line({ sessionUpdate: 'usage_update', used: 7, size: 100 }))
-  expect(parse(line({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn', usage })).map((n) => n.k)).toEqual(['usage'])
+  expect(parse(line({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn', usage })).map((n) => n.k)).toEqual([
+    'usage',
+    'used',
+  ])
   expect(parse(line({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' }))).toEqual([])
   expect(parse(line({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn', usage }))).toEqual([])
   parse(line({ sessionUpdate: 'state_update', state: 'requires_action' }))
@@ -511,7 +530,7 @@ test('a warning notice before steered is held until steered, after its own outpu
   const parse = relayEvents()
   const title = 'the agent offers no speed option, so this run goes without it'
   expect(parse(line({ sessionUpdate: 'notice', severity: 'warning', title }))).toEqual([])
-  expect(parse(JSON.stringify({ relay: 'session', sessionId: ROOT, cwd: CWD }))).toEqual([{ k: 'session', id: ROOT }])
+  expect(parse(JSON.stringify({ relay: 'session', sessionId: ROOT, cwd: CWD }))).toEqual([{ k: 'session', id: ROOT, folder: CWD }])
   expect(parse(JSON.stringify({ relay: 'steered' }))).toEqual([{ k: 'steered' }, { k: 'notice', t: `Warning: ${title}` }])
 })
 

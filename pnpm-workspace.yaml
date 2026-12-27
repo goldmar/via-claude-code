@@ -5,6 +5,11 @@ allowBuilds:
 # Dropped: pi's runtime dependencies its types never reach (179 MB -> 74 MB).
 # A type that moves into one of these turns into `any`; checks/sdk.ts
 # fails the type check when that happens.
+minimumReleaseAgeExclude:
+  - '@agentclientprotocol/sdk@2.15.0'
+  - 'oxc-parser@0.163.0'
+  - '@oxc-parser/*@0.163.0'
+  - '@oxc-project/types@0.163.0'
 overrides:
   '@anthropic-ai/sdk': '-'
   '@aws-sdk/client-bedrock-runtime': '-'
@@ -16,7 +21,6 @@ overrides:
   '@smithy/node-http-handler': '-'
   'brace-expansion': '-'
   'chalk': '-'
-  'cross-spawn': '-'
   'diff': '-'
   'grok-mermaid': '-'
   'highlight.js': '-'

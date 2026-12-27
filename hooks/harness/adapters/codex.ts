@@ -1,24 +1,28 @@
-import type { Choice } from '../../../types'
 import { isRecord } from '../../shared/json'
-import type { Adapter, Mode } from '../adapter'
+import type { Adapter, Choice, Mode } from '../adapter'
+import { relayPools } from '../core/quota'
 import { relayEvents } from '../core/relay-events'
-import { type AcpMode, type AcpSpec, acpForget, acpMode, acpStart } from '../spec'
+import { type AcpMode, type AcpSpec, acpForget, acpMode, acpStart, acpUsage } from '../spec'
 
-export const CODEX: AcpSpec = {
+const CODEX: AcpSpec = {
   name: 'codex',
   command: ['codex-acp'],
   env: { CODEX_PATH: 'codex' },
   steer: 'steering',
+  login: 'codex login --device-auth',
   acp: 2,
   modes: {
     readOnly: { agentMode: 'read-only', policy: 'deny' },
+    plan: { agentMode: 'read-only', policy: 'deny', config: { collaboration_mode: 'plan' } },
     bypassPermissions: { agentMode: 'agent-full-access', policy: 'allow' },
     dontAsk: { agentMode: 'workspace-write', policy: 'deny' },
     default: { agentMode: 'workspace-write', policy: 'ask' },
     acceptEdits: { agentMode: 'workspace-write', policy: 'ask' },
-    auto: { agentMode: 'workspace-write', policy: 'ask' },
+    auto: { agentMode: 'agent', policy: 'ask' },
   },
   thinking: 'reasoning_effort',
+  asyncAsks: 'codex',
+  signIn: 'chat-gpt-device-code',
 }
 
 export function codexMode(choice: Choice, mode: Mode): AcpMode {
@@ -28,7 +32,7 @@ export function codexMode(choice: Choice, mode: Mode): AcpMode {
 export const codex = {
   name: 'codex',
   bin: 'codex',
-  about: "Codex CLI agent: OpenAI's models, own tools in Codex's sandbox (none in bypass mode); asks you before going past it.",
+  about: "Codex CLI agent: OpenAI's models, with Codex's own tools in its sandbox; it asks before going past the sandbox.",
   catalogue: {
     argv: ['codex', 'debug', 'models'],
     ids: (stdout: string) => {
@@ -44,23 +48,23 @@ export const codex = {
     },
   },
   readOnly: 'enforced',
-  tools: ['read', 'write'],
+  plan: 'native',
+  tools: ['read'],
   thinking: 'offered',
   options: true,
-  steer: true,
+  forks: 'anywhere',
+  optionExample: 'fast-mode=fast',
   defaultModel: false,
-  relay: {
-    install: {
-      package: '@agentclientprotocol/codex-acp',
-      folder: 'relay/codex-acp',
-      entry: 'node_modules/@agentclientprotocol/codex-acp/dist/index.js',
-    },
+  install: {
+    package: '@agentclientprotocol/codex-acp',
+    folder: 'relay/codex-acp',
+    entry: 'node_modules/@agentclientprotocol/codex-acp/dist/index.js',
+    latest: 'codexAcp',
   },
   unsafeReadOnly: {
     folder: '.codex',
-    harmless: [],
     own: true,
-    why: "codex-acp trusts the working folder, so codex would load this project's .codex config, whose MCP servers and hooks run outside its sandbox",
+    why: "codex-acp trusts a working folder you haven't marked untrusted, so codex would load this project's .codex config, whose MCP servers and hooks run outside its sandbox",
   },
   readOnlyGuard: {
     argv: ['codex', 'mcp', 'list', '--json', '--disable', 'plugins'],
@@ -78,8 +82,8 @@ export const codex = {
       }
     },
   },
-  start: ({ choice, prompt, session, root, inbox, files, guard, mode, installed }) => {
-    const readOnly = codexMode(choice, mode).agentMode === 'read-only'
+  start: ({ choice, prompt, session, root, steering, files, guard, mode, installed }) => {
+    const readOnly = choice.tools === 'read'
     if (readOnly && guard === undefined) throw new Error('codex cannot prove read-only without its MCP guard')
     if (installed === undefined) throw new Error('codex-acp is not installed')
     return acpStart(CODEX, {
@@ -87,14 +91,14 @@ export const codex = {
       prompt,
       readOnly: choice.tools === 'read',
       mode,
-      inbox,
+      steering,
       files,
       session,
       model: choice.model,
       thinking: choice.thinking,
       options: choice.config,
       command: ['node', installed],
-      ...(readOnly ? { env: guard } : {}),
+      env: readOnly ? guard : undefined,
     })
   },
   reopen: { argv: (session) => ['codex', 'resume', session], midRun: true },
@@ -103,8 +107,14 @@ export const codex = {
       if (installed === undefined) throw new Error('codex-acp is not installed')
       return acpForget(CODEX, { root, session, command: ['node', installed] })
     },
-    note: 'Codex keeps it archived: `codex unarchive <session>` brings it back.',
+    note: 'Codex deletes it for good, archive included.',
+  },
+  usage: {
+    request: ({ root, installed }) => {
+      if (installed === undefined) throw new Error('codex-acp is not installed')
+      return acpUsage(CODEX, { root, command: ['node', installed] })
+    },
+    pools: relayPools,
   },
   events: () => relayEvents('codex'),
-  model: () => undefined,
 } as const satisfies Adapter

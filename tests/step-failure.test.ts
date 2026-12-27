@@ -1,4 +1,5 @@
 import { expect, mock, type TestBody, test } from 'claude-code/testing'
+import { child } from './child'
 import { agentInfo, agentStore, NODE, pinned, pluginData, run, runTurn, STEP } from './helpers'
 
 type On = Parameters<TestBody>[1]
@@ -28,19 +29,12 @@ const CAPTURED = [
   { sessionId: ROOT, update: { sessionId: CHILD, state: { stopReason: 'end_turn', state: 'idle' }, sessionUpdate: 'subagent_update' } },
 ]
 
-async function nestedChild(
-  $: Parameters<TestBody>[0],
-  on: On,
-  failure?: string,
-  refused?: 'transcript',
-  auto?: boolean,
-  afterText: unknown[] = [],
-) {
+async function nestedChild($: Parameters<TestBody>[0], on: On, failure?: string, auto?: boolean, afterText: unknown[] = []) {
   const clock = mock.clock(on)
   mock.env(on, { HOME: '/home/u' })
   const store = agentStore(on, { a1: { harness: 'codex' } })
   on('agent.list', () => ({ value: [agentInfo({ id: 'a1', description: 'parent', type: 'via:codex' })] }))
-  on('session.messages', (_, e) => (refused === 'transcript' && e.agentId === 'n1' ? { deny: 'transcript unavailable' } : { value: [] }))
+  on('session.messages', () => ({ value: [] }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('agent.spawn', (_, e) => ({ agentId: 'n1', model: e.model ?? 'codex' }))
   on('fs.stat', () => ({ value: { kind: 'file', size: 1, mtimeMs: 0, isLink: false } }))
@@ -49,7 +43,7 @@ async function nestedChild(
   on('fs.write', () => ({ value: undefined }))
   on('process.run', () => ({ value: NODE }))
   const line = (events: unknown[]) => `${events.map((e) => JSON.stringify(e)).join('\n')}\n`
-  on('process.spawn', async function* () {
+  child(on, async function* () {
     yield { stream: 'stdout', text: line(CAPTURED.slice(0, 5)) }
     yield {
       stream: 'stdout',
@@ -92,6 +86,65 @@ async function nestedChild(
   return { clock, requests, store, finish: () => run($, { ...STEP, index: 1 }) }
 }
 
+test("a nested agent's report is taken before Claude Code tells anyone of it, and its parent's goes on", async ($, on) => {
+  on('agent.report', (_, event) => ({ text: event.text }))
+  await nestedChild($, on)
+  const report = {
+    subagentType: 'via:codex',
+    provider: { plugin: 'via', tier: 'user' as const },
+    status: 'completed' as const,
+    text: 'done',
+  }
+  expect(await $.agent.report({ ...report, agentId: 'n1', parentAgentId: 'a1' })).toEqual({ consumed: expect.any(String) })
+  expect(await $.agent.report({ ...report, agentId: 'a1' })).toEqual({ text: 'done' })
+})
+
+const REPORT = {
+  subagentType: 'via:codex',
+  provider: { plugin: 'via', tier: 'user' as const },
+  status: 'completed' as const,
+  text: 'done',
+  agentId: 'n1',
+}
+const RESUME = {
+  tool_use_id: 'send',
+  subagentType: 'via:codex',
+  prompt: 'What did you find?',
+  description: 'List acp',
+  provider: { plugin: 'engine', tier: 'core' as const },
+  parentModel: 'codex',
+  background: true,
+  fork: false,
+  resume: { agentId: 'n1' },
+}
+
+test('a message to a nested agent is refused at once, running or finished, and names the agent to message instead', async ($, on) => {
+  const passed: string[] = []
+  on('tool.call', { tool: 'SendMessage' }, (_, e) => {
+    passed.push(String(e.to))
+    return { result: { success: true, message: 'queued' } }
+  })
+  await nestedChild($, on)
+  const sent = await $.tool.call({ tool: 'SendMessage', tool_use_id: 'm1', to: 'n1', message: 'What did you find?' })
+  expect(sent.result).toEqual({
+    success: false,
+    message: "n1 is codex's own subagent, which takes messages only from codex. Send this to a1, the agent that started it.",
+  })
+  expect(await $.agent.spawn(RESUME)).toEqual({ deny: expect.stringContaining('Send this to a1') })
+  await $.tool.call({ tool: 'SendMessage', tool_use_id: 'm2', to: 'other', message: 'hi' })
+  expect(passed).toEqual(['other'])
+})
+
+test('a nested agent an earlier load of the plugin started neither reports to its parent nor takes a message', async ($, on) => {
+  on('agent.report', (_, event) => ({ text: event.text }))
+  agentStore(on, { n1: { harness: 'codex', nested: true } })
+  on('agent.list', () => ({ value: [] }))
+  expect(await $.agent.report({ ...REPORT, parentAgentId: 'a1' })).toEqual({ consumed: expect.any(String) })
+  expect(await $.agent.report({ ...REPORT, agentId: 'other' })).toEqual({ text: 'done' })
+  const sent = await $.tool.call({ tool: 'SendMessage', tool_use_id: 'm1', to: 'n1', message: 'hi' })
+  expect(sent.result).toMatchObject({ success: false, message: expect.stringContaining('Send this to the agent that started it') })
+})
+
 test('a failed nested child keeps its partial text and ends with the failure, never a signature', async ($, on) => {
   const child = await nestedChild($, on, 'Authentication required')
   const pending = run($, { ...STEP, turnId: 'nested', agentId: 'n1', model: 'gpt-6-luna' })
@@ -114,7 +167,7 @@ test("a nested child's notice is said in its own answer, after what it said and 
     sessionId: CHILD,
     update: { sessionUpdate: 'notice', severity: 'info', title: 'Model rerouted', description: 'Switched from a to b.' },
   }
-  const child = await nestedChild($, on, undefined, undefined, false, [notice])
+  const child = await nestedChild($, on, undefined, false, [notice])
   const pending = run($, { ...STEP, turnId: 'nested', agentId: 'n1', model: 'gpt-6-luna' })
   await child.clock.settle()
   await child.finish()
@@ -122,25 +175,23 @@ test("a nested child's notice is said in its own answer, after what it said and 
   expect(result.answer).toBe('steps.ts\n\nModel rerouted. Switched from a to b.\n\n— answered by codex subagent, gpt-6-luna')
 })
 
-test("a nested step whose hook throws ends in via, never as a model request with the harness's model", async ($, on) => {
-  const child = await nestedChild($, on, undefined, 'transcript')
-  const { result } = await run($, { ...STEP, turnId: 'nested', agentId: 'n1' })
-  expect(result.answer).toBe('The codex subagent failed: via could not render its next step.')
-  expect(result.stopReason).toBe('end_turn')
-  expect(result.toolUses).toEqual([])
-  expect(child.requests()).toBe(0)
-})
-
-test('a step whose hook throws says why in the log, not only in the answer', async ($, on) => {
+test('a step whose hook throws ends in via, never as a model request, and says why in the log', async ($, on) => {
   const logged: string[] = []
   on('ui.log', (_, e) => {
     logged.push(e.text)
     return { value: undefined }
   })
-  const child = await nestedChild($, on, undefined, 'transcript')
-  await run($, { ...STEP, turnId: 'nested', agentId: 'n1' })
-  expect(logged.some((line) => line.includes("via's step for codex failed") && line.includes('transcript unavailable'))).toBe(true)
-  expect(child.requests()).toBe(0)
+  agentStore(on, { a1: { harness: 'codex' } })
+  on('agent.list', () => ({ deny: 'list unavailable' }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  const requests = fallback(on)
+  await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'List acp' })
+  const { result } = await run($)
+  expect(result.answer).toBe('The codex failed: via could not render its next step.')
+  expect(result.stopReason).toBe('end_turn')
+  expect(result.toolUses).toEqual([])
+  expect(requests()).toBe(0)
+  expect(logged.some((line) => line.includes("via's step for codex failed") && line.includes('list unavailable'))).toBe(true)
 })
 
 test("a nested agent's spawn and answer are kept for a new process", async ($, on) => {
@@ -167,7 +218,7 @@ function newProcess(on: On, report?: string, handback?: { handedBack: boolean })
   })
   let spawned = 0
   // biome-ignore lint/correctness/useYield: a streaming hook must be an async generator, even one that answers at once
-  on('process.spawn', async function* () {
+  child(on, async function* () {
     spawned += 1
     return { value: { code: 0, signal: null } }
   })
@@ -207,14 +258,8 @@ test('an auto-mode nested agent never handed back hands its saved answer back in
   expect(result.toolUses[0]?.name).toBe('SubagentHandback')
 })
 
-test('a nested agent whose step failed is saved as failed, not left to read as cut off', async ($, on) => {
-  const child = await nestedChild($, on, undefined, 'transcript')
-  await run($, { ...STEP, turnId: 'nested', agentId: 'n1' })
-  expect(child.store.record('n1')?.report).toBe('The codex subagent failed: via could not render its next step.')
-})
-
 test("an auto-mode nested agent's handback is marked done once it hands back, for a new process to see", async ($, on) => {
-  const child = await nestedChild($, on, undefined, undefined, true)
+  const child = await nestedChild($, on, undefined, true)
   const pending = run($, { ...STEP, turnId: 'nested', agentId: 'n1', model: 'gpt-6-luna' })
   await child.clock.settle()
   await child.finish()
@@ -224,7 +269,7 @@ test("an auto-mode nested agent's handback is marked done once it hands back, fo
 })
 
 test("a nested child's answer said before its last call is said again in its last step", async ($, on) => {
-  const child = await nestedChild($, on, undefined, undefined, false, [
+  const child = await nestedChild($, on, undefined, false, [
     { sessionId: CHILD, update: { toolCallId: 'x', title: 'ls', kind: 'read', status: 'in_progress', sessionUpdate: 'tool_call_update' } },
     { sessionId: CHILD, update: { toolCallId: 'x', status: 'failed', sessionUpdate: 'tool_call_update' } },
   ])

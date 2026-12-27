@@ -3,9 +3,12 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Norm } from '../hooks/harness/core/norm'
 import { relayEvents } from '../hooks/harness/core/relay-events'
 import { childRun } from '../hooks/nested/children'
-import { type Children, closeChildren, route, woken } from '../hooks/nested/core/children'
-import { answerCall, CHILD_CALL, type Mark, pump, startJob } from '../hooks/run/core/steps'
-import { agentInfo, agentStore, NODE, pinned, pluginData, run, STEP } from './helpers'
+import { type Children, closeChildren, nestedFor, route } from '../hooks/nested/core/children'
+import { answerCall } from '../hooks/run/core/answer-call'
+import type { Mark } from '../hooks/run/core/jobs'
+import { CHILD_CALL, pump, startJob } from '../hooks/run/core/steps'
+import { child, STOP } from './child'
+import { agentInfo, agentStore, NODE, pinned, pluginData, run, runTurn, STEP } from './helpers'
 
 const ROOT = '01a18155-81d4-7ba0-8246-5cba1d8adb3b'
 const CHILD = `${ROOT}:subagent:01a18155-8b4f-7403-bb8f-f472976c48cd`
@@ -248,6 +251,7 @@ test("a child's progress and step rows stream before its final message", async (
     calls: new Map(),
     spawns: new Map(),
     handed: new Map(),
+    peers: new Map(),
   }
   const step = { turnId: 't1', index: 0, agentId: 'n1' }
   const signal = new AbortController().signal
@@ -463,6 +467,7 @@ test('a spawn mark ends the step with an Agent call in the background, remembere
     calls: new Map(),
     spawns: new Map<string, string>(),
     handed: new Map(),
+    peers: new Map(),
   }
   const step = pump(w, {
     job,
@@ -485,19 +490,6 @@ test('a spawn mark ends the step with an Agent call in the background, remembere
   expect(w.spawns.get(id)).toBe('a1/c#1')
 })
 
-test("a nested agent's end or message to its via parent is a wake, and a prompt beside one still runs", () => {
-  const nested = new Map([['n1', { key: 'a1/c#1' }]])
-  const ended = `[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event, NOT a message from the user.\nDo NOT interpret this as user acknowledgement, confirmation, or response to any pending question.\nNo human input has been received since the last genuine user message in this conversation.\n\n<task-notification>\n<tool-use-id>${CHILD_CALL}t1_1</tool-use-id>\n<status>completed</status>\n</task-notification>`
-  expect(woken(ended, nested)).toBe('')
-  const note =
-    'Another Claude session sent a message while you were working:\n<agent-message from="n1">\n  Note: The server-side auto mode classifier was unavailable.\n</agent-message>\n\nThat "other Claude session" is an agent working inside this same session.'
-  expect(woken(note, nested)).toBe('')
-  expect(woken(`${ended}\n\nReview the error handling in src/api.`, nested)).toBe('Review the error handling in src/api.')
-  expect(woken('<agent-message from="someone-else">hi</agent-message>', nested)).toBeUndefined()
-  expect(woken('<agent-message from="n1" summary="done">ok</agent-message>', nested)).toBe('')
-  expect(woken('Review the error handling in src/api.', nested)).toBeUndefined()
-})
-
 test('a child answers during a parent tool, whose continuation still delivers its eventual output', async ($, on) => {
   const clock = mock.clock(on)
   agentStore(on, { a1: { harness: 'codex' } })
@@ -517,7 +509,7 @@ test('a child answers during a parent tool, whose continuation still delivers it
     release = resolve
   })
   const line = (events: unknown[]) => `${events.map((event) => JSON.stringify(event)).join('\n')}\n`
-  on('process.spawn', async function* () {
+  child(on, async function* () {
     requests += 1
     yield { stream: 'stdout', text: line([CAPTURED[0], CAPTURED[1], CAPTURED[6]]) }
     yield {
@@ -619,6 +611,86 @@ test('a child answers during a parent tool, whose continuation still delivers it
   expect(requests).toBe(1)
 })
 
+test('a subagent of a run that replaced one still stopping keeps its own view; the old one ends as stopped', async ($, on) => {
+  const clock = mock.clock(on)
+  agentStore(on, { a1: { harness: 'codex' } })
+  mock.env(on, { HOME: '/home/u' })
+  on('agent.list', () => ({ value: [agentInfo({ id: 'a1', description: 'parent', type: 'via:codex' })] }))
+  on('session.messages', () => ({ value: [] }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 1, mtimeMs: 0, isLink: false } }))
+  pinned(on)
+  pluginData(on)
+  on('fs.write', () => ({ value: undefined }))
+  on('process.run', () => ({ value: NODE }))
+  let nested = 0
+  on('agent.spawn', (_, e) => {
+    nested += 1
+    return { agentId: `n${nested}`, model: e.model ?? 'codex' }
+  })
+  const line = (events: unknown[]) => `${events.map((event) => JSON.stringify(event)).join('\n')}\n`
+  let stop!: () => void
+  const stopping = new Promise<void>((resolve) => {
+    stop = resolve
+  })
+  let finish!: () => void
+  const finishing = new Promise<void>((resolve) => {
+    finish = resolve
+  })
+  let runs = 0
+  child(
+    on,
+    async function* (_, _e, next) {
+      runs += 1
+      const isOld = runs === 1
+      yield { stream: 'stdout', text: line([...CAPTURED.slice(0, 5), CAPTURED[10]]) }
+      if (!isOld) {
+        await finishing
+        yield { stream: 'stdout', text: line([CAPTURED[9], CAPTURED[11], CAPTURED[13]]) }
+        return { value: { code: 0, signal: null } }
+      }
+      await new Promise<void>((resolve) => {
+        if (next.signal.aborted) resolve()
+        next.signal.addEventListener('abort', () => resolve(), { once: true })
+      })
+      return { value: { code: null, signal: 'SIGTERM' } }
+    },
+    { sending: (text) => (text.trim() === STOP ? stopping : undefined) },
+  )
+  const spawnedBy = async (turnId: string) => {
+    await $.turn.start({ turnId, text: 'go', agentId: 'a1' })
+    const { chunks } = await run($, { ...STEP, turnId })
+    const tool = chunks.find((chunk) => chunk.kind === 'tool')
+    expect(tool?.kind === 'tool' && tool.name).toBe('Agent')
+    const { agentId } = await $.agent.spawn({
+      tool_use_id: tool?.kind === 'tool' ? tool.id : '',
+      subagentType: 'via:codex',
+      prompt: 'List acp',
+      description: 'List acp',
+      provider: { plugin: 'engine', tier: 'core' },
+      parentModel: 'codex',
+      parentAgentId: 'a1',
+      background: true,
+      fork: false,
+    })
+    const [nestedRun] = await Promise.all([
+      run($, { ...STEP, turnId: `nested-${turnId}`, agentId: agentId ?? '' }),
+      runTurn($, { ...STEP, turnId, index: 1 }),
+    ])
+    return nestedRun
+  }
+  const old = spawnedBy('t1')
+  await clock.settle()
+  const fresh = spawnedBy('t2')
+  await clock.settle()
+  expect(runs).toBe(2)
+  stop()
+  await clock.settle()
+  finish()
+  expect((await old).result.answer).toContain('The codex subagent failed: the harness run was stopped')
+  expect((await fresh).result.answer).toBe('steps.ts\n\n— answered by codex subagent, gpt-6-luna')
+})
+
 test('a handed question moved up behind a spawn answerCall took is shown at its place, before what the harness said after it', async ($, on) => {
   const clock = mock.clock(on)
   agentStore(on, { a1: { harness: 'codex' } })
@@ -653,7 +725,7 @@ test('a handed question moved up behind a spawn answerCall took is shown at its 
     update: { content: { text, type: 'text' }, messageId, sessionUpdate: 'agent_message_chunk' },
   })
   const line = (events: unknown[]) => `${events.map((event) => JSON.stringify(event)).join('\n')}\n`
-  on('process.spawn', async function* (_, _e, next) {
+  child(on, async function* (_, _e, next) {
     yield { stream: 'stdout', text: line([CAPTURED[0], CAPTURED[1], form('q1'), form('q2')]) }
     await called.opened
     yield { stream: 'stdout', text: line([CAPTURED[6]]) }
@@ -701,7 +773,7 @@ test('a handed question moved up behind a spawn answerCall took is shown at its 
   await clock.settle()
   spawned.open()
   expect((await x).result).toBe('The harness tool is still running; showing its subagent now.')
-  const reply = await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'staging', tool_use_id: 'm1' })
+  const reply = await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'q1: staging', tool_use_id: 'm1' })
   expect(reply.result).toMatchObject({ success: true })
   expect(tools((await step()).chunks)).toEqual(['Agent'])
   const waiting = await step()
@@ -715,4 +787,64 @@ test('a handed question moved up behind a spawn answerCall took is shown at its 
   expect(text, 'what the harness said before the spawn is shown').toContain('<T1>')
   expect(tools(chunks), 'the handed question comes next, in the same step').toEqual(['SendMessage'])
   expect(text, 'what the harness said after the question moved up waits for the next step').not.toContain('<T2>')
+})
+
+test("a harness's message from a child session goes to that child; from the root or no session, to the run", () => {
+  const parse = relayEvents()
+  parse(JSON.stringify(CAPTURED[0]))
+  parse(JSON.stringify(CAPTURED[1]))
+  const peersLine = (session?: string) => JSON.stringify({ relay: 'peers', id: 'p2', ...(session === undefined ? {} : { session }) })
+  expect(parse(peersLine(CHILD))).toEqual([{ k: 'peers', id: 'p2', child: CHILD }])
+  expect(parse(peersLine())).toEqual([{ k: 'peers', id: 'p2' }])
+  const peerLine = (session?: string) =>
+    JSON.stringify({ relay: 'peer', id: 'p1', to: 'main', message: 'hi', ...(session === undefined ? {} : { session }) })
+  const peer: Norm = { k: 'peer', id: 'p1', to: 'main', message: 'hi' }
+  expect(parse(peerLine(CHILD))).toEqual([of(CHILD, peer)])
+  expect(parse(peerLine(ROOT))).toEqual([peer])
+  expect(parse(peerLine())).toEqual([peer])
+})
+
+test("a child's message goes out as that nested agent's own SendMessage, its answer owed to the run that holds the harness", async () => {
+  const w = world()
+  route(w, 'a1', 'via:claude', { k: 'child', id: 'c', parent: 'root', title: 'Review' })
+  w.nested.set('n1', 'a1/c#1')
+  route(w, 'a1', 'via:claude', of('c', { k: 'peer', id: 'p1', to: 'main', message: 'hi' }))
+  const job = startJob('t1', () =>
+    childRun(w, {
+      agentId: 'n1',
+      name: 'claude',
+      e: { turnId: 't1', index: 0 },
+      signal: new AbortController().signal,
+      handback: false,
+      wait: () => new Promise(() => {}),
+    }),
+  )
+  const peers = new Map<string, { agentId: string; id: string }>()
+  const steps = {
+    ...w,
+    tool: 'mcp__plugin_via_step__step',
+    jobs: new Map([['n1', job]]),
+    calls: new Map(),
+    spawns: new Map(),
+    handed: new Map(),
+    peers,
+  }
+  const signal = new AbortController().signal
+  const first = await drain(
+    pump(steps, { job, e: { turnId: 't1', index: 0, agentId: 'n1' }, signal, wait: () => new Promise<void>(() => {}) }),
+  )
+  const [use] = first.result.toolUses
+  expect(use).toMatchObject({ name: 'SendMessage', input: { to: 'main', message: 'hi' } })
+  expect([...peers.values()]).toEqual([{ agentId: 'a1', id: 'p1' }])
+})
+
+test('a nested agent is found by the run and child session it shows; the newest when the child ran twice', () => {
+  const nested = new Map([
+    ['n1', 'a1/c#1'],
+    ['n2', 'a1/c#2'],
+    ['n3', 'a1/cc#1'],
+    ['n4', 'a2/c#1'],
+  ])
+  expect(nestedFor(nested, 'a1', 'c')).toBe('n2')
+  expect(nestedFor(nested, 'a1', 'd')).toBeUndefined()
 })

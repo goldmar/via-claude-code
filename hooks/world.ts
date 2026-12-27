@@ -1,25 +1,32 @@
 import type { Records } from './agents/record'
-import type { Starts } from './agents/starting'
 import type { Adapter } from './harness/adapter'
 import type { Installs } from './harness/install'
 import type { Children } from './nested/core/children'
-import type { Asking, Handed, Inbox } from './questions/steer'
-import type { Steps } from './run/core/steps'
+import type { Asking, Handed, Inbox } from './questions/state'
+import type { Steps } from './run/core/jobs'
+import type { StepUsage } from './run/core/step'
+import type { Pipe } from './run/pipe'
 
-export type Turn = { prompt: string; done?: true; wake?: true }
+export type Turn = { prompt: string; done?: true; used?: StepUsage }
 
+import type { Remotes } from './run/remote'
 export type World = Steps<Handed> &
   Children &
   Records &
-  Starts &
   Installs &
-  Asking & {
+  Asking &
+  Remotes & {
     adapters: ReadonlyMap<string, Adapter>
     defaultModel: string
     latest: ReadonlySet<string>
     timeoutMinutes: number
+    raiseContextWindow: boolean
+    peerMessages: boolean
     turns: Map<string, Turn>
-    seeds: Map<string, string>
+    starting: { harness: string; mode: string; handback: boolean }[]
     others: Set<string>
+    started: Map<string, { session: string; at: number }>
     inboxes: Map<string, Inbox>
+    waking: Map<string, string>
+    stdins: Map<string, Pipe>
   }

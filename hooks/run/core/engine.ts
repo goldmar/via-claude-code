@@ -1,24 +1,31 @@
+import { tail } from '../../harness/core/events'
 import type { Ask, Norm } from '../../harness/core/norm'
+import { plain } from '../../shared/text'
+import type { Mark } from './jobs'
 import { finish } from './report'
 import { closeOpen, type RunPorts, type RunState, runState, take } from './run-state'
 import type { Exit, Feed, Piece, StepChunk, StepUsage, Timer } from './step'
-import type { Mark } from './steps'
 
-const ANSI = /\u001b\[[0-9;]*m/g
 const MISSING_MODEL = /refused model|model.*not found|not found.*model|unknown model|invalid model|no such model|model.*does not exist/i
+const STDERR_SHOWN = 2000
 export type RunResult = { aborted: boolean; signed: string; usage: StepUsage | null; block: number; next?: string }
 
 export type EngineHost = {
   readonly name: string
+  readonly where?: string
   readonly timeoutMinutes: number
   after(ms: number, wake: () => void): Timer
-  save(session: string): Promise<void>
+  save(session: string, folder?: string): Promise<void>
   answer(ask: Ask): void
+  failPeers(): void
+  listPeers(asked: { readonly id: string; readonly child?: string }): void
   close(stopped: 'limit' | 'abort' | undefined): Promise<void>
+  askStop(): Promise<boolean>
+  endInput(): Promise<void>
+  terminate(): Promise<void>
   interrupt(): string | undefined
   steersLeft(steered: number): string[]
   undelivered(steered: number): string | undefined
-  requested(): string | undefined
   nearest(model: string): string[]
 }
 
@@ -26,7 +33,6 @@ export type EngineInput = {
   readonly ports: RunPorts
   readonly parse: (line: string) => Norm[]
   readonly block: number
-  readonly session: string | undefined
   readonly prompt: string
   readonly model: string | undefined
   readonly models: readonly string[]
@@ -44,6 +50,7 @@ type Loop = {
   failure: string
   stopped: Stop | undefined
   exited: boolean
+  dropped: boolean
   timer: Timer | undefined
 }
 
@@ -62,8 +69,9 @@ async function* ingest(host: EngineHost, loop: Loop, text: string): AsyncGenerat
   loop.buffer = lines.pop() ?? ''
   for (const line of lines) for (const chunk of loop.take(line)) yield chunk
   while (state.asks.length > 0) host.answer(state.asks.shift() as Ask)
+  for (const asked of state.lists.splice(0)) host.listPeers(asked)
   if (state.issued !== undefined) {
-    await host.save(state.issued)
+    await host.save(state.issued.id, state.issued.folder)
     state.issued = undefined
   }
 }
@@ -94,11 +102,11 @@ function lostNotice(host: EngineHost, state: RunState): string | undefined {
     : undefined
 }
 
-function failureOf(host: EngineHost, loop: Loop, exit: Exit): string {
+function failureOf(host: EngineHost, loop: Loop, exit: Exit, why: string): string {
   const state = loop.s
   if (state.error) return state.error
   if (exit.code === 0 && state.writer.report.trim()) return ''
-  const why = loop.stderr.replace(ANSI, '').trim() || '(no stderr)'
+  if (loop.dropped) return `The ssh connection to ${host.where} failed.\n${why}`
   return exit.code !== 0 ? `${host.name} exited with ${exit.code ?? exit.signal}.\n${why}` : `${host.name} ended with no answer.\n${why}`
 }
 
@@ -118,25 +126,51 @@ async function settleExit(host: EngineHost, input: EngineInput, loop: Loop, exit
   const lost = lostNotice(host, loop.s)
   if (lost !== undefined) await host.save('')
   if (lost === undefined && onlyCompacted(input, loop.s, exit)) loop.s.writer.report = 'Compacted the conversation.'
-  const failure = lost ?? failureOf(host, loop, exit)
-  return failure + didYouMean(host, input, failure)
+  const why = plain(loop.stderr) || '(no stderr)'
+  const full = lost ?? failureOf(host, loop, exit, why)
+  const shown = lost ?? failureOf(host, loop, exit, tail(why, STDERR_SHOWN))
+  return shown + didYouMean(host, input, full)
 }
 
 async function* exited(feed: Feed, host: EngineHost, input: EngineInput, loop: Loop): AsyncGenerator<Chunk, void> {
   for (const chunk of loop.take(loop.buffer)) yield chunk
-  if (loop.s.issued !== undefined) await host.save(loop.s.issued)
+  if (loop.s.issued !== undefined) await host.save(loop.s.issued.id, loop.s.issued.folder)
   const exit = await feed.result
+  loop.dropped = host.where !== undefined && exit.code === SSH_FAILED && !loop.stderr.includes(RELAY_SAYS)
   loop.failure = await settleExit(host, input, loop, exit)
 }
 
 async function* cutOff(host: EngineHost, loop: Loop): AsyncGenerator<Chunk, void> {
-  const tail = loop.take(loop.buffer)
-  if (loop.stopped === 'limit') for (const chunk of tail) yield chunk
-  if (loop.s.issued !== undefined) await host.save(loop.s.issued)
+  const rest = loop.take(loop.buffer)
+  if (loop.stopped === 'limit') for (const chunk of rest) yield chunk
+  const why = plain(loop.stderr)
+  if (loop.stopped === 'limit' && why && !loop.s.writer.report.trim())
+    loop.s.notices.push(`${host.name}'s stderr:\n${tail(why, STDERR_SHOWN)}`)
+  if (loop.s.issued !== undefined) await host.save(loop.s.issued.id, loop.s.issued.folder)
 }
 
-async function release(pieces: AsyncIterator<Piece, Exit>, host: EngineHost, loop: Loop): Promise<void> {
-  if (!loop.exited) void Promise.resolve(pieces.return?.(undefined as never)).catch(() => {})
+const STOP_GRACE_MS = 3000
+const SSH_FAILED = 255
+const RELAY_SAYS = 'acp relay: '
+
+async function drain(pieces: AsyncIterator<Piece, Exit>): Promise<void> {
+  for (;;) if ((await pieces.next()).done) return
+}
+
+async function letItStop(feed: Feed, pieces: AsyncIterator<Piece, Exit>, host: EngineHost): Promise<boolean> {
+  let timer: Timer | undefined
+  const grace = new Promise<false>((resolve) => (timer = host.after(STOP_GRACE_MS, () => resolve(false))))
+  void drain(pieces).catch(() => {})
+  const asked = await Promise.race([host.askStop(), grace])
+  const ended = asked && (await Promise.race([feed.result.then(() => true), grace]))
+  timer?.cancel()
+  return ended
+}
+
+async function release(feed: Feed, pieces: AsyncIterator<Piece, Exit>, host: EngineHost, loop: Loop): Promise<void> {
+  host.failPeers()
+  if (loop.exited) await host.endInput()
+  else if (!(await letItStop(feed, pieces, host))) await host.terminate()
   loop.timer?.cancel()
   await host.close(loop.stopped)
 }
@@ -160,7 +194,7 @@ async function* conclude(host: EngineHost, loop: Loop): AsyncGenerator<Chunk, Ru
   const state = loop.s
   if (loop.stopped === 'abort') return { aborted: true, signed: '', usage: null, block: state.writer.index }
   const interrupt = host.interrupt()
-  if (interrupt !== undefined && loop.failure && loop.stopped === undefined) {
+  if (interrupt !== undefined && loop.failure && loop.stopped === undefined && !loop.dropped) {
     yield state.writer.say('\n▸ interrupted\n')
     return {
       aborted: false,
@@ -170,9 +204,13 @@ async function* conclude(host: EngineHost, loop: Loop): AsyncGenerator<Chunk, Ru
       next: [...host.steersLeft(state.steered), interrupt].join('\n\n'),
     }
   }
+  if (state.cut) state.notices.push(`${host.name} was interrupted: the answer above is what it said before.`)
+  if (host.where && state.opened)
+    state.notices.push(`${host.name} works on ${host.where}: the files it read or changed are there, not on this machine.`)
+  if (loop.dropped && state.opened)
+    state.notices.push(`${host.name} may still be working there, and a follow-up starts a second run beside it: check that machine first.`)
   const done = finish({
     name: host.name,
-    requested: host.requested,
     notices: state.notices,
     stopped: loop.stopped,
     timeoutMinutes: host.timeoutMinutes,
@@ -188,7 +226,7 @@ async function* conclude(host: EngineHost, loop: Loop): AsyncGenerator<Chunk, Ru
 }
 
 export async function* engine(feed: Feed, host: EngineHost, input: EngineInput): AsyncGenerator<StepChunk | Mark, RunResult> {
-  const state = runState(input.block, input.session)
+  const state = runState(input.block)
   const loop: Loop = {
     s: state,
     take: (line) => input.parse(line).flatMap((event) => take(state, input.ports, event)),
@@ -197,6 +235,7 @@ export async function* engine(feed: Feed, host: EngineHost, input: EngineInput):
     failure: '',
     stopped: undefined,
     exited: false,
+    dropped: false,
     timer: undefined,
   }
   const pieces = feed[Symbol.asyncIterator]()
@@ -206,7 +245,7 @@ export async function* engine(feed: Feed, host: EngineHost, input: EngineInput):
   } catch (err) {
     loop.failure = `${host.name} could not run (is it installed and on PATH?): ${String(err)}`
   } finally {
-    await release(pieces, host, loop)
+    await release(feed, pieces, host, loop)
   }
   for (const chunk of closing(host, loop)) yield chunk
   return yield* conclude(host, loop)

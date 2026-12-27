@@ -2,114 +2,87 @@
 
 # via
 
-Keep Claude Code as the lead and hand the work to Codex, Gemini (Antigravity), OpenCode, Muse or pi, as native Claude Code subagents on your own login. Their steps cost no Claude tokens, and only their answer comes back into Claude's context. You can follow up or steer them like any other subagent.
+Codex, Gemini, OpenCode, pi and more as Claude Code subagents, on your own logins.
 
-I wanted to keep Claude Code as my main tool but use my other subscriptions instead of paying for more Claude tokens. I was tired of Claude running `codex` from Bash with no way to see what it was doing. Everything else I found either swapped Claude's model or read another terminal's screen, which wastes tokens. ACP turned out to be the right way to talk to the other CLIs, so via makes them real Claude Code subagents.
+- **Pain:** you work in Claude Code but pay for other models too. Claude running `codex` from Bash shows you nothing, and swapping Claude's model loses Claude as the lead.
+- **Fix:** Claude plans and delegates; the other harness does the work as a real subagent. You see its steps, steer it, answer its questions and follow up.
+- **Why care:** each task goes to the harness, model and effort that fits it. The work costs no Claude tokens, and only the answer lands in Claude's context.
+- **How:** via drives each CLI over [ACP](https://agentclientprotocol.com) and shows its steps as a subagent's. It stores no credentials.
 
 ![A via:codex agent in Claude Code, its steps folded into lines such as "Ran 4 commands"](https://github.com/user-attachments/assets/e36113c3-b375-4f0d-99ae-5851e73105e9)
 
-A harness's steps fold into one line, such as "Ran 3 commands, 1 failed"; ctrl+o shows each step and its output.
-
 ## Set up
 
-`/plugin install via --marketplace SeanLF/via-claude-code` in Claude Code, or from a shell:
-
 ```
 claude plugin install via --marketplace SeanLF/via-claude-code
 ```
 
-Installed it before 0.12.0, as `via@claude-code-subagent-harnesses`? That marketplace was renamed, so updates stop there. Move to the new one, then set your `via` settings in `/config` again:
-
-```
-claude plugin uninstall via@claude-code-subagent-harnesses
-claude plugin marketplace remove claude-code-subagent-harnesses
-claude plugin install via --marketplace SeanLF/via-claude-code
-```
-
-Since 0.12.0, `via` keeps its files (Codex's adapter, messages to running agents, `VIA_TRACE` traces) in its Claude Code plugin data folder, which uninstalling `via` deletes. Earlier versions used `~/.claude/via`, which `via` no longer reads: you can delete it.
-
-Needs Node 22.18 or later (23.6 or later on Node 23) on PATH; Codex also needs npm. Install at least one harness: [Codex](https://github.com/openai/codex), [Antigravity CLI](https://github.com/google-antigravity/antigravity-cli), [OpenCode](https://opencode.ai), the Muse CLI (`muse`) or [pi](https://pi.dev). Your agent can run the installs; signing in opens a browser, so that part is yours. Restart Claude Code afterwards, and again after adding another harness, so it sees what's on your PATH. Tested on macOS, CI also runs on Linux; Windows is untested.
-
-## Who it's for
-
-Claude Code users who want Claude to plan and lead while cheaper models do the work: on a ChatGPT or Google plan, OpenCode's free models, or any provider through pi. Also for a second model's review, without switching windows.
-
-Codex, the Antigravity CLI (`agy`) and the Muse CLI (`muse`) are OpenAI's, Google's and Meta's own tools, so you sign in to them directly. Google has [suspended accounts](https://discuss.ai.google.dev/t/paid-pro-subscriber-banned-instantly-for-testing-opencode-oauth/124403) whose Google login was used through third-party tools, though it later said it was lifting those bans. `via` stores no credentials, and no Claude subagent sits in between: the harness's work costs no Claude tokens; Claude only writes the task and reads the answer.
-
-Not for you if:
-
-- Claude Code isn't your main window: use a harness that switches models itself (OpenCode, pi, Cursor).
-- You want Claude Code itself to run on another model: [claude-code-router](https://github.com/musistudio/claude-code-router).
-
-Pairs with OpenAI's [codex-plugin-cc](https://github.com/openai/codex-plugin-cc) if you want its review commands, a review before Claude stops, or to move a session into Codex.
-
-## What I've used it for
-
-- Codex, to spend my ChatGPT plan too: a TypeScript migration one slice per agent, refactors, mutation testing.
-- Free models for small tasks, on OpenCode's free tier or OpenRouter through pi.
-- A review by a model that didn't write the code.
-- The same fix on two models, to see which one is good enough.
-
-> [!IMPORTANT]
-> - Each harness runs its own tools as you, with its own permission settings, outside Claude Code's. The one thing `via` enforces is read-only: plan mode, or `tools: read` at the top of the prompt. Codex, OpenCode and pi then can't write. agy has no read-only mode, so `via` won't run it in one.
-> - Outside read-only, a repository's `.codex`, `.opencode` and `.pi` config loads, as if you had trusted it. In a repository you didn't write, use `tools: read`. Codex and OpenCode then won't run at all in a repository that has its own `.codex` or `.opencode` folder.
-> - pi and OpenCode are third-party clients. A subscription login there is subject to that provider's rules for third-party clients.
+Needs Node 22.18+ and npm, and one harness below, signed in. Restart Claude Code after adding a harness.
 
 ## Use
 
-Ask in plain language: "Have codex review src/api". Optional lines at the top of the prompt set options. They carry over to that agent's follow-ups.
+"Have codex review src/api."
 
-| Line | Effect |
+| Input | Effect |
 | --- | --- |
-| `model: <model>` | The harness's model |
-| `tools: read` | Read-only, whatever the permission mode |
-| `thinking: <level>` | Reasoning effort; a level the harness or model doesn't have is refused |
-| `config: <option>=<value>` | Codex and OpenCode: one of the harness's own options that tune its model, such as `fast-mode=on`; one per line, `fast-mode=` drops it. Never a mode or sandbox option, and none in a read-only run |
-| `via-help` | Lists the harness's options instead of running it |
+| `model: <model>` line | The harness's model |
+| The Agent tool's `effort` | Its thinking level |
+| `tools: read` line | Read-only, in any mode |
+| `config: <option>=<value>` line | One of its model options |
+| `host: <machine>[:<folder>]` line | Runs it on that machine over ssh, in that folder |
+| `fork: <agent>` line | Starts from a copy of what that agent knows (Codex, Claude, OpenCode, agy, omp) |
+| `via-help` as the prompt | Its options and models |
 
-A message to a running Codex, OpenCode, agy, muse or pi agent reaches it at its next step; `interrupt:` first stops the current step. That holds for Claude's SendMessage; one you type into the agent's view waits in Claude Code until the current step ends, so it can't cut a long command short. A harness's own question for you (ACP elicitation, such as Codex's questions in its plan mode) shows in Claude Code's question dialog, whole; type under "Other" for your own text. An agent in the background adds "Let Claude answer": picking it, your `askUserQuestionTimeout` passing (`via` times it, from when the dialog opens), or a `claude -p` run sends the question to the main agent, whose SendMessage back is the answer rather than a steer, until the harness withdraws the question. A foreground agent can't: the main agent would hear only once its turn ends. A link to open, or a form the dialog can't show, uses Claude Code's form instead. A completed answer ends with the model the harness reports; one only taken from your `model:` line says `(requested)`, and a harness that won't say gets `model not reported`.
-
-### Your agents
-
-Claude has one tool for `via`'s 50 most recent agents, across sessions and projects: ask "which via agents do I have?", "open that codex run in a pane" or "forget the old opencode agents".
-
-- **list:** each agent's harness, title, whether it's running (in any Claude Code session), and the command that opens its session in the harness's own UI.
-- **open:** that command alone, run from the folder the agent worked in; Claude runs it, in a pane if it can. `codex resume <id>` works even while the agent runs. OpenCode (`opencode -s <id>`), agy (`agy --conversation <id>`), muse (`muse resume <id>`) and pi (`pi --session <id>`) only between runs; OpenCode also only while its background service runs, since opening would start one (see OpenCode below).
-- **forget:** deletes the harness session and `via`'s record, once you say yes in Claude Code's dialog, and never while it runs; the agent can't be resumed after. Codex keeps a forgotten session archived (`codex unarchive <id>`). agy, muse and pi offer `via` no way to delete a session, so their agents stay; pi's `/resume` picker deletes its own.
-
-## Permissions
-
-- **Read-only:** Codex runs in its read-only sandbox with MCP servers and plugins off; OpenCode and pi get reading tools only; muse runs with its writes and shell disabled at the host.
-- **Bypass mode:** Codex runs with full access, no sandbox, as Claude Code itself does in bypass: its commands reach any file and the network. agy runs without its sandbox too, so its commands reach credentials such as `~/.kube`; muse drops its sandbox in bypass mode too.
-- **Otherwise:** Codex works in its workspace sandbox and asks before going past it; OpenCode, pi, agy and muse use their own permission settings. Codex also edits outside a Git repository.
-- **Accept-edits and auto modes:** agy runs in its own `accept-edits` or `auto` mode, so it stops asking about edits, or about edits and safe commands. Under agy's `strict` setting, `auto` still asks as `strict` does. Codex and OpenCode run as in default mode: Codex edits its workspace unasked already, and OpenCode has no such mode. muse likewise has no accept-edits mode and runs as in default there; in auto mode it asks only when an action requires it.
-- A harness's question (Codex past its sandbox, OpenCode where its config says `ask`, agy under `request-review` or `strict`) shows in Claude Code's dialog with only a one-time allow and a deny. There's no "always allow", so no approval outlives the run. No answer, or `claude -p`, is a deny. Bypass mode approves; don't-ask mode denies. The mode is set when the agent starts; a follow-up to an agent that finished takes the current one. pi never asks.
-- When a harness starts its own subagent, `via` approves that call without asking you.
+Lines go at the top of the prompt and hold for follow-ups. `host:` needs an ssh login by key or agent, and node and the harness on that machine's PATH; the agent stays there. Ask Claude to check a machine first: that also adds agents for harnesses only it has, from your next session. Message a running agent to steer it; start with `interrupt:` to stop its current step. Ask Claude to list, open or forget your via agents. Ask how much of each plan is left: Codex, Claude and agy report it. In Claude Code and Codex, each session via starts is named `via: <task>`.
 
 ## Harnesses
 
-Each loads its own user config and instructions files (agy reads your global `AGENTS.md`).
+| Agent type | Runs | `tools: read` | Plan mode |
+| --- | --- | --- | --- |
+| `via:codex` | [Codex](https://github.com/openai/codex) | yes | yes |
+| `via:agy` | [Antigravity CLI](https://github.com/google-antigravity/antigravity-cli) | refused | yes |
+| `via:opencode` | [OpenCode](https://opencode.ai) | yes | yes |
+| `via:pi` | [pi](https://pi.dev) | reading tools | read-only |
+| `via:omp` | [oh-my-pi](https://github.com/can1357/oh-my-pi) | yes | read-only |
+| `via:mcode` | MiniMax Code CLI | refused | refused |
+| `via:vibe` | Mistral Vibe CLI | refused | refused |
+| `via:muse` | Muse CLI | yes | read-only |
+| `via:claude` | A second Claude Code session | refused | yes |
 
-- `codex`: an interrupted command keeps running until the run ends. A subagent's task shows as its nested agent's prompt only with Codex's v1 subagent tools. Codex lets the model pick, and gpt-6-luna picks the v2 tools. These [send no task text](https://github.com/openai/codex/issues/61750), so the nested agent gets its title instead.
-- `agy`: commands run in Antigravity's sandbox, away from credentials such as `~/.kube`, except in bypass mode; its own file edits, and commands that write outside the project, are not held back by it. A command that runs past 10 seconds goes to the background, and agy waits for it before it answers; if it ends its turn first, the answer names the command. `thinking:` takes low, medium or high, for Gemini models only.
-- `opencode`: a read-only run replaces your own `OPENCODE_CONFIG_CONTENT`. An OpenCode background service that starts while a `via` OpenCode agent is working resumes the agent's turn as if it had died, so the turn runs twice ([anomalyco/opencode#51213](https://github.com/anomalyco/opencode/issues/51213)). Opening `opencode` starts one when none is running, and replaces one of another version, as after an upgrade. Start it (`opencode service start`, or `restart` after an upgrade) while no `via` agent is working.
-- `muse`: Meta's Muse models over the Muse CLI's own ACP server, on your Muse login. Claude's modes map onto its mode selector: promptUnmatched in default and accept-edits, onRequest in auto, denyUnmatched in don't-ask and read-only, allowAll in bypass; bypass drops its sandbox, and a read-only run disables its writes and shell at the host. It offers no thinking or config options over ACP, so `thinking:` and `config:` lines are refused and your saved muse settings apply instead. In a read-only run its MCP tools follow your muse rules under denyUnmatched, and a project `.mcp.json` — whose servers muse starts at session start in a trusted folder — refuses the read-only run. `muse exec --list-models` lists its models.
-- `pi`: any model pi reaches by API key or `/login`. On a ChatGPT login it runs pi's own tools, not Codex's sandbox. `tools:` takes a pi tool list: one of only `read`, `grep`, `find`, `ls` is read-only and skips the project's `.pi` extensions, even in a project you trusted; any other, such as `-bash,read`, can edit and loads them.
+## Permissions
+
+A harness runs its own tools as you, in its nearest match to your Claude Code mode. Bypass means no sandbox and no prompts. Its permission questions show in Claude Code's dialog; don't-ask denies them.
+
+- In a repository you didn't write, use `tools: read`: its `.codex`, `.opencode` or `.omp` config can otherwise run code. Don't use omp there at all: it can run a project's code as it starts (`bunfig.toml`, `.env`, MCP servers), in a read-only run too.
+- Approving an omp `task` call approves all its subagent does: omp doesn't ask again.
+- Rewind doesn't undo a harness's edits. Use git.
+- pi, omp and OpenCode are third-party clients; a subscription login there follows that provider's rules.
 
 ## Settings
 
-In `/config`, or `pluginConfigs` in `settings.json`:
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `timeoutMinutes` | 30 | Stops a longer run, keeping its output |
+| `defaultModel` | | pi's model when the prompt names none |
+| `codexAcp` | `pinned` | `latest` installs the newest Codex adapter each session |
+| `raiseContextWindow` | off | Lets a via agent pass 1M tokens of context |
+| `peerMessages` | off | Gives each harness a `message` tool to reach the lead, a teammate or another session, and an `agents` tool that lists them |
 
-- `timeoutMinutes` (default 30): a longer run is stopped; its partial output is kept.
-- `defaultModel`: pi's model when the prompt has no `model:` line.
-- `codexAcp` (default `pinned`): `pinned` installs Codex's adapter from the lockfile `via` ships, hash-checked, no install scripts. `latest` installs the newest once per Claude Code session.
+## How it's built
 
-Claude Code doesn't know a harness model's context size: it assumes 1M tokens (200k with `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`) and would stop a `via` agent there. While the main model is a Claude model, `via` raises `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, which only sizes models Claude Code doesn't know, so any other such agent in the session gets the same window. It then reads the main session's window and takes the value back if that window moved, as with a gateway's `claude-sonnet-latest`, or can't be read. It checks again after `/model` and before each of your turns. A value you set is left alone.
+```mermaid
+flowchart LR
+  cc[Claude Code] <-- plugin API --> client["Client<br><code>hooks/</code>"]
+  client --> core["Core<br><code>hooks/*/core/</code><br>pure, no Claude Code types"]
+  client <-- JSON lines --> relay["Relay<br><code>relay/</code><br>standalone ACP client"]
+  relay <-- ACP --> harness[Codex, OpenCode, pi, ...]
+```
 
-## Develop
+- A new harness is one adapter file in `hooks/harness/adapters/`. `via:claude` needed no relay change.
+- Another lead, such as via for Codex, would replace only the client layer.
 
-`mise install && pnpm install`, then `pnpm lint`, `pnpm test` and `pnpm validate`; see [CONTRIBUTING.md](CONTRIBUTING.md). Harness tool calls show in transcripts as calls to `via`'s `step` tool.
+Details in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Credit
 
-Inspired by [pi-agent-for-claude](https://github.com/FazalAAli/pi-agent-for-claude) by Fazal Ali. [claudexor](https://github.com/razzant/claudexor)'s Antigravity adapter was prior art for `via:agy`. The relay bundles the [ACP TypeScript SDK](https://github.com/agentclientprotocol/typescript-sdk) (Apache-2.0) and zod (MIT); see `relay/THIRD_PARTY_LICENSES`. MIT licence.
+Inspired by [pi-agent-for-claude](https://github.com/FazalAAli/pi-agent-for-claude) by Fazal Ali; [claudexor](https://github.com/razzant/claudexor)'s Antigravity adapter was prior art for `via:agy`. The relay bundles the [ACP TypeScript SDK](https://github.com/agentclientprotocol/typescript-sdk) (Apache-2.0) and zod (MIT); see `relay/THIRD_PARTY_LICENSES`. MIT licence.

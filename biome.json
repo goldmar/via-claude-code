@@ -11,6 +11,7 @@
       "mcp/**",
       "tests/**",
       "relay/src/**",
+      "relay/pi-peer.ts",
       "relay/test/**",
       "relay/checks/**",
       "checks/**",
@@ -35,11 +36,21 @@
     }
   },
   "linter": {
-    "enabled": true
+    "enabled": true,
+    "rules": {
+      "suspicious": {
+        "noImportCycles": {
+          "level": "error",
+          "options": {
+            "ignoreTypes": false
+          }
+        }
+      }
+    }
   },
   "overrides": [
     {
-      "includes": ["hooks/**", "relay/src/**", "mcp/*.mts"],
+      "includes": ["hooks/**", "relay/src/**", "relay/pi-peer.ts", "mcp/*.mts"],
       "linter": {
         "rules": {
           "complexity": {
@@ -552,12 +563,49 @@
                 },
                 "patterns": [
                   {
-                    "group": ["../../**", "./../../**", "!../../hooks/harness/core/wire-relay.ts", "./**/../**"],
-                    "message": "The relay is its own process: of via's code it reads only the lines it prints and reads (hooks/harness/core/wire-relay.ts)."
+                    "group": [
+                      "../../**",
+                      "./../../**",
+                      "!../../hooks/harness/core/wire-relay.ts",
+                      "!../../hooks/harness/core/path.ts",
+                      "./**/../**"
+                    ],
+                    "message": "The relay is its own process: of via's code it reads only the lines it prints and reads (hooks/harness/core/wire-relay.ts) and the PATH lookup it shares with the hooks (hooks/harness/core/path.ts)."
                   },
                   {
                     "group": ["claude-code/*"],
                     "message": "The relay runs outside Claude Code."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["relay/src/core/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "claude-code": "The relay runs outside Claude Code."
+                },
+                "patterns": [
+                  {
+                    "group": ["../**", "./../**", "..", "!../shell.mts", "!../../../hooks/harness/core/wire-relay.ts", "./**/../**"],
+                    "message": "relay/src/core is the relay's core: it imports its own files, the relay's contract (relay/src/shell.mts) and the lines it prints and reads (hooks/harness/core/wire-relay.ts); never a relay file that does I/O."
+                  },
+                  {
+                    "group": ["claude-code/*"],
+                    "message": "The relay runs outside Claude Code."
+                  },
+                  {
+                    "group": ["*", "*/**", "!./**", "!../**", "@*/**", "!@agentclientprotocol/sdk/**", "!zod/**", "node:*"],
+                    "message": "The relay's core does no I/O: of packages it imports only the ACP SDK and zod, and no node module."
                   }
                 ]
               }

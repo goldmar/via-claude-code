@@ -1,9 +1,19 @@
 import type { ProcessSpawnRequest } from 'claude-code'
-import type { Choice } from '../../types'
 
-export type { Ask, Mode, Norm, Question, Usage } from './core/norm'
+export type { Ask, Mode, Norm, Question } from './core/norm'
 
 import type { Mode, Norm } from './core/norm'
+import type { QuotaPool } from './core/wire-relay'
+
+export type Choice = {
+  model?: string
+  tools?: string
+  thinking?: string
+  config?: Readonly<Record<string, string>>
+  host?: string
+}
+
+export type Fork = { readonly session: string; readonly readOnly: boolean; readonly folder?: string }
 
 export type Adapter = {
   readonly name: string
@@ -15,31 +25,35 @@ export type Adapter = {
     readonly preferred?: { readonly file: string; pick(text: string): string | undefined }
   }
   readonly readOnly: 'enforced' | 'none'
+  readonly plan?: 'native'
   readonly tools?: readonly string[]
+  readonly toolList?: string
   readonly thinking: readonly string[] | 'offered'
   readonly options?: true
-  readonly steer: boolean
+  readonly forks?: 'anywhere' | 'in place'
+  readonly optionExample?: string
   readonly defaultModel: boolean
   readonly models?: string
-  readonly unsafeReadOnly?: { readonly folder: string; readonly harmless: readonly string[]; readonly why: string; readonly own?: boolean }
+  readonly unsafeReadOnly?: { readonly folder: string; readonly why: string; readonly own?: boolean }
   readonly readOnlyGuard?: {
     readonly argv: readonly string[]
     env(stdout: string): Record<string, string> | undefined
     readonly why: string
   }
-  readonly relay?: {
-    readonly install?: { readonly package: string; readonly folder: string; readonly entry: string }
-  }
+  readonly install?: { readonly package: string; readonly folder: string; readonly entry: string; readonly latest?: string }
   readonly reopen?: {
     argv(session: string): readonly string[]
     readonly midRun: boolean
     readonly note?: string
     readonly service?: { readonly argv: readonly string[]; running(stdout: string): boolean; readonly why: string }
   }
-  sessionOf?(agentId: string): string
   readonly forget?: {
     request(config: { root: string; session: string; installed?: string }): { argv: readonly string[]; env: Record<string, string> }
     readonly note?: string
+  }
+  readonly usage?: {
+    request(config: { root: string; installed?: string }): { argv: readonly string[]; env: Record<string, string> }
+    pools(stdout: string): readonly QuotaPool[] | undefined
   }
   start(config: {
     choice: Choice
@@ -47,15 +61,13 @@ export type Adapter = {
     session?: string
     agentId: string
     root: string
-    inbox?: string
+    steering?: boolean
     files?: string
     guard?: Readonly<Record<string, string>>
     mode: Mode
     installed?: string
+    peer?: boolean
+    fork?: Fork
   }): ProcessSpawnRequest
-  events(session: string | undefined): (line: string) => Norm[]
-  model(choice: Choice): string | undefined
+  events(): (line: string) => Norm[]
 }
-
-export type PromptAdapter = Pick<Adapter, 'name' | 'readOnly' | 'thinking' | 'tools' | 'options'>
-export type HelpAdapter = PromptAdapter & Pick<Adapter, 'bin' | 'about' | 'steer' | 'defaultModel' | 'models'>

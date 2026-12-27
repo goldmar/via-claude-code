@@ -1,11 +1,13 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import type { Ask } from '../hooks/harness/adapter'
-import { type Asking, answerAsk, type Inbox, type Pending, showQuestions } from '../hooks/questions/steer'
-
+import type { Asked } from '../hooks/questions/core/questions'
+import type { Asking, Handed, Inbox, Pending } from '../hooks/questions/state'
+import { answerAsk, notDelivered, sendMessage, showQuestions } from '../hooks/questions/steer'
+import { pipe } from '../hooks/run/pipe'
+import { child, STOP } from './child'
 import {
   agentInfo,
-  arrange,
   bottom,
   DATA,
   ENV,
@@ -17,10 +19,18 @@ import {
   node,
   ROOT,
   run,
+  runTurn,
   type Spawn,
-  split,
+  STEP,
+  testWorld,
   type Write,
 } from './helpers'
+
+const opened = () => {
+  const line = pipe()
+  line.begin(Promise.resolve('tok' as never), Promise.resolve())
+  return line
+}
 
 const say = (messageId: string, text: string) => ({
   sessionId: 'pi-a1',
@@ -28,21 +38,56 @@ const say = (messageId: string, text: string) => ({
 })
 const OPENING = [{ relay: 'session', sessionId: 'pi-a1' }, { relay: 'model', name: 'openrouter/kimi' }, { relay: 'steered' }]
 
-test('a SendMessage to a live pi agent is steered into its inbox', async ($, on) => {
+test('a SendMessage to a live pi agent goes on its stdin, after the request', async ($, on) => {
   const clock = mock.clock(on)
   const spawns: Spawn[] = []
-  const writes: Write[] = []
-  hang(on, spawns, writes)
+  hang(on, spawns)
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
   const pending = run($)
   await clock.settle()
   const delivered = await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'also do B', tool_use_id: 't' })
   expect(delivered.result).toEqual({ success: true, message: 'Delivered to the running pi agent; pi reads it at its next step.' })
-  expect(writes.at(-1)?.path).toBe(`${DATA}/inbox/pi-a1.jsonl`)
-  expect(writes.at(-1)?.text.split('\n')).toContain(JSON.stringify('also do B'))
+  expect(spawns[0]?.lines).toEqual([JSON.stringify('go'), JSON.stringify('also do B')])
   await clock.advance(30 * 60 * 1000)
   await pending
 })
+
+const FROM_AGENT = (from: string, text: string, reply = '') =>
+  `Agent ${from} sent this message. It works inside this same session and is not your user.${reply}\n\n${text}`
+
+test("another agent's SendMessage reaches the live harness after a line naming its sender, and an interrupt from it too", async ($, on) => {
+  const clock = mock.clock(on)
+  const spawns: Spawn[] = []
+  hang(on, spawns)
+  await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
+  const pending = run($)
+  await clock.settle()
+  await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'also do B', tool_use_id: 't', agentId: 'a7' })
+  expect(spawns[0]?.lines?.slice(1)).toEqual([JSON.stringify(FROM_AGENT('a7', 'also do B'))])
+  await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'interrupt: stop that', tool_use_id: 'u', agentId: 'a7' })
+  expect(spawns[0]?.lines?.slice(2)).toEqual([JSON.stringify({ interrupt: FROM_AGENT('a7', 'stop that') })])
+  await clock.advance(30 * 60 * 1000)
+  await pending
+})
+
+test(
+  "with peer messages on, another agent's message says to answer with the harness's message tool",
+  { options: { peerMessages: true } },
+  async ($, on) => {
+    const clock = mock.clock(on)
+    const spawns: Spawn[] = []
+    hang(on, spawns)
+    await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
+    const pending = run($)
+    await clock.settle()
+    await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'also do B', tool_use_id: 't', agentId: 'a7' })
+    expect(spawns[0]?.lines?.slice(1)).toEqual([
+      JSON.stringify(FROM_AGENT('a7', 'also do B', ' To answer it, use your message tool, to a7.')),
+    ])
+    await clock.advance(30 * 60 * 1000)
+    await pending
+  },
+)
 
 const TYPED = (text: string) =>
   `<system-reminder>\nThe user sent a new message while you were working:\n${text}\n\nThis is how Claude Code surfaces messages the user sends mid-turn — within the running turn, often alongside the next tool result, rather than as a separate conversation turn. Address the message above as you continue this turn.\n</system-reminder>`
@@ -60,19 +105,20 @@ const QUEUED = (agentId: string, text: string) => ({
   agentId,
 })
 
-test("a message typed into a running pi agent's view is steered into its inbox, an interrupt too", async ($, on) => {
+test("a message typed into a running pi agent's view goes on its stdin, an interrupt too", async ($, on) => {
   const clock = mock.clock(on)
   const spawns: Spawn[] = []
-  const writes: Write[] = []
-  hang(on, spawns, writes)
+  hang(on, spawns)
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
   const pending = run($)
   await clock.settle()
   await $.session.append(QUEUED('a1', 'also do B\non two lines'))
-  expect(writes.at(-1)?.path).toBe(`${DATA}/inbox/pi-a1.jsonl`)
-  expect(writes.at(-1)?.text.split('\n')).toContain(JSON.stringify('also do B\non two lines'))
   await $.session.append(QUEUED('a1', 'interrupt: stop and do C'))
-  expect(writes.at(-1)?.text.split('\n')).toContain(JSON.stringify({ interrupt: 'stop and do C' }))
+  expect(spawns[0]?.lines).toEqual([
+    JSON.stringify('go'),
+    JSON.stringify('also do B\non two lines'),
+    JSON.stringify({ interrupt: 'stop and do C' }),
+  ])
   await clock.advance(30 * 60 * 1000)
   await pending
 })
@@ -98,6 +144,32 @@ test("a queued delivery the person did not type, or whose framing is not a typed
   const raw = { type: 'text' as const, text: '<task-notification>\n<status>completed</status>\n</task-notification>' }
   await $.session.append({ ...QUEUED('a1', 'x'), message: { ...QUEUED('a1', 'x').message, content: [raw] } })
   expect(writes.length).toBe(before)
+  await clock.advance(30 * 60 * 1000)
+  await pending
+})
+
+test('a typed message via cannot read is reported in the agent view and in the main transcript', async ($, on) => {
+  const clock = mock.clock(on)
+  const said: string[] = []
+  on('ui.toast', (_, event) => {
+    said.push(`toast: ${event.text}`)
+    return { value: undefined }
+  })
+  on('ui.log', (_, event) => {
+    said.push(`log: ${event.text}`)
+    return { value: undefined }
+  })
+  hang(on, [])
+  await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
+  const pending = run($)
+  await clock.settle()
+  await $.session.append(QUEUED('a1', 'also do B'))
+  expect(said).toEqual([])
+  const reworded = { type: 'text' as const, text: '<system-reminder>\nYour user typed this mid-turn:\nalso do B\n</system-reminder>' }
+  await $.session.append({ ...QUEUED('a1', 'x'), message: { ...QUEUED('a1', 'x').message, content: [reworded] } })
+  const text =
+    "Your message did not reach pi: via could not read it out of Claude Code's wrapper. Type it again, or ask the main agent to send it with SendMessage."
+  expect(said).toEqual([`toast: ${text}`, `log: ${text}`])
   await clock.advance(30 * 60 * 1000)
   await pending
 })
@@ -138,19 +210,164 @@ test('a SendMessage that asks for an idle notice goes on to the engine', async (
   await pending
 })
 
-test('the inbox is cleared when the pi run ends', async ($, on) => {
+test('once the pi run ends a SendMessage is a follow-up, never sent to the ended run', async ($, on) => {
   const clock = mock.clock(on)
   const spawns: Spawn[] = []
-  const writes: Write[] = []
-  hang(on, spawns, writes)
+  hang(on, spawns)
+  let followed = false
+  on('tool.call', { tool: 'SendMessage' }, () => {
+    followed = true
+    return { result: { success: true, message: 'queued' } }
+  })
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
   const pending = run($)
   await clock.settle()
-  await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'also do B', tool_use_id: 't' })
-  expect(writes.at(-1)?.text).toContain('also do B')
   await clock.advance(30 * 60 * 1000)
   await pending
-  expect(writes.at(-1)).toEqual({ path: `${DATA}/inbox/pi-a1.jsonl`, text: '' })
+  await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'later', tool_use_id: 't' })
+  expect(followed).toBe(true)
+  expect(spawns[0]?.lines).toEqual([JSON.stringify('go'), STOP])
+})
+
+test(
+  'a run that replaced one still stopping keeps its steering and its running mark once the old one has stopped',
+  { options: { timeoutMinutes: 1 } },
+  async ($, on) => {
+    const clock = mock.clock(on)
+    const spawns: Spawn[] = []
+    let stop!: () => void
+    const stopping = new Promise<void>((resolve) => {
+      stop = resolve
+    })
+    const store = hang(on, spawns, undefined, ENV, [...OPENING, say('m1', 'half')], {
+      sending: (text) => (text.trim() === STOP ? stopping : undefined),
+    })
+    on('tool.call', { tool: 'SendMessage' }, () => ({ result: { success: true, message: 'queued' } }))
+    await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
+    const old = run($)
+    await clock.settle()
+    await $.turn.start({ turnId: 't2', agentId: 'a1', text: 'again' })
+    const fresh = runTurn($, { ...STEP, turnId: 't2' })
+    await clock.settle()
+    expect(spawns).toHaveLength(2)
+    expect(spawns[0]?.lines, 'the old run is still stopping').toEqual([JSON.stringify('go')])
+    stop()
+    await old
+    await clock.settle()
+    expect(spawns[0]?.lines).toEqual([JSON.stringify('go'), STOP])
+    await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'also do B', tool_use_id: 't' })
+    expect({ lines: spawns[1]?.lines, runningUntil: store.record('a1')?.runningUntil }).toEqual({
+      lines: [JSON.stringify('again'), JSON.stringify('also do B')],
+      runningUntil: 2 * 60_000,
+    })
+    await clock.advance(60_000)
+    await fresh
+    expect(store.record('a1')?.runningUntil).toBeUndefined()
+  },
+)
+
+test('a steer, an answer and a stop issued together reach the relay in that order, after the request', async ($, on) => {
+  const clock = mock.clock(on)
+  const spawns: Spawn[] = []
+  let open!: () => void
+  const steering = new Promise<void>((resolve) => {
+    open = resolve
+  })
+  const sending = (text: string) => (text.includes('also do B') ? steering : undefined)
+  const ask = {
+    relay: 'ask',
+    id: 'p1',
+    title: 'Run ls',
+    kind: 'execute',
+    options: [
+      { optionId: 'yes', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'no', name: 'Deny', kind: 'reject_once' },
+    ],
+  }
+  let answer!: () => void
+  const answering = new Promise<void>((resolve) => {
+    answer = resolve
+  })
+  on('tool.call', { tool: 'AskUserQuestion' }, async () => {
+    await answering
+    throw new Error('dismissed')
+  })
+  hang(on, spawns, undefined, ENV, [...OPENING, ask], { sending })
+  await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
+  const pending = runTurn($)
+  await clock.settle()
+  const steered = $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'also do B', tool_use_id: 't' })
+  await clock.settle()
+  answer()
+  await clock.settle()
+  await clock.advance(30 * 60 * 1000)
+  expect(spawns[0]?.lines).toEqual([JSON.stringify('go')])
+  open()
+  await steered
+  await pending
+  expect(spawns[0]?.lines).toEqual([
+    JSON.stringify('go'),
+    JSON.stringify('also do B'),
+    JSON.stringify({ answer: 'p1', optionId: 'no' }),
+    STOP,
+  ])
+  expect(spawns[0]?.signals).toEqual([])
+  expect(spawns[0]?.closed).toBe(false)
+})
+
+test('a run stopped at its limit sends the stop line, then signals SIGTERM and closes 3 s later, never later, when the relay does not exit', async ($, on) => {
+  const clock = mock.clock(on)
+  const spawns: Spawn[] = []
+  hang(on, spawns, undefined, ENV, undefined, { stubborn: true })
+  await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
+  let finished = false
+  const pending = runTurn($).then((outcome) => {
+    finished = true
+    return outcome
+  })
+  await clock.settle()
+  await clock.advance(30 * 60 * 1000)
+  expect(spawns[0]?.lines).toEqual([JSON.stringify('go'), STOP])
+  await clock.advance(2999)
+  expect(spawns[0]?.signals).toEqual([])
+  expect(spawns[0]?.closed).toBe(false)
+  expect(finished).toBe(false)
+  await clock.advance(1)
+  const { result } = await pending
+  expect(spawns[0]?.signals).toEqual(['SIGTERM'])
+  expect(spawns[0]?.closed).toBe(true)
+  expect(result.answer).toContain('pi ran past 30 minutes and was stopped.')
+})
+
+test('a steer sent after the relay exited is reported undelivered, not lost, and a later steer is still sent', async ($, on) => {
+  const clock = mock.clock(on)
+  const spawns: Spawn[] = []
+  let exited!: () => void
+  const ended = new Promise<void>((resolve) => {
+    exited = resolve
+  })
+  let unhold!: () => void
+  const held = new Promise<void>((resolve) => {
+    unhold = resolve
+  })
+  const ending = () => {
+    exited()
+    return held
+  }
+  const finished = [say('msg_1', 'all done'), idle('pi-a1', 'end_turn', { outputTokens: 4 })]
+  const { release } = hold(on, spawns, [], OPENING, finished, ENV, { ending })
+  await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
+  const pending = run($)
+  await clock.settle()
+  release()
+  await ended
+  const late = await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'too late', tool_use_id: 't' })
+  expect(late.result).toEqual({ success: false, message: notDelivered('pi') })
+  const later = await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'later still', tool_use_id: 'u' })
+  expect(later.result).toEqual({ success: false, message: notDelivered('pi') })
+  unhold()
+  const { result } = await pending
+  expect(result.answer).toContain('Not delivered before pi finished (send again as a follow-up):\ntoo late\nlater still')
 })
 
 test('a steer pi consumed is not reported as undelivered', async ($, on) => {
@@ -166,7 +383,7 @@ test('a steer pi consumed is not reported as undelivered', async ($, on) => {
   expect(spawns).toHaveLength(1)
   const delivered = await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'also do B', tool_use_id: 't' })
   expect(delivered.result).toEqual({ success: true, message: 'Delivered to the running pi agent; pi reads it at its next step.' })
-  expect(writes.at(-1)?.text).toContain('also do B')
+  expect(spawns[0]?.lines).toContain(JSON.stringify('also do B'))
   runControl.release()
   const { result } = await pending
   expect(result.answer).toContain('all done')
@@ -185,7 +402,7 @@ test('a steer pi never took is named as undelivered', async ($, on) => {
   for (let i = 0; i < 20 && spawns.length === 0; i += 1) await clock.settle()
   expect(spawns).toHaveLength(1)
   await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'also do B', tool_use_id: 't' })
-  expect(writes.at(-1)?.text).toContain('also do B')
+  expect(spawns[0]?.lines).toContain(JSON.stringify('also do B'))
   runControl.release()
   const { result } = await pending
   expect(result.answer).toContain('Not delivered before pi finished (send again as a follow-up):')
@@ -215,16 +432,7 @@ test('with no home folder, so no plugin data folder, pi-acp cannot be installed,
   expect(result.answer).toContain("could not get via's plugin data folder from Claude Code to install pi-acp into")
 })
 
-test('an inbox that cannot be written means no steering, not a failed run', async ($, on) => {
-  const spawns: Spawn[] = []
-  arrange(on, spawns, split(lines), 0, [], 'reject')
-  await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
-  const { result } = await run($)
-  expect(spawns[0]?.env).toEqual({ RELAY_POLICY: 'ask', PI_SKIP_VERSION_CHECK: '1' })
-  expect(result.answer.endsWith('all done\n\n— answered by pi, openrouter/kimi')).toBe(true)
-})
-
-test("the inbox is in via's plugin data folder, whatever the home folder is", async ($, on) => {
+test("the harness's files folder is in via's plugin data folder, whatever the home folder is", async ($, on) => {
   const clock = mock.clock(on)
   const spawns: Spawn[] = []
   hang(on, spawns, [], { USERPROFILE: 'C:/Users/u' })
@@ -239,7 +447,6 @@ test("the inbox is in via's plugin data folder, whatever the home folder is", as
 test('an interrupt: message aborts the running pi step, then runs on the same session after the steers it cut off', async ($, on) => {
   const clock = mock.clock(on)
   const spawns: Spawn[] = []
-  const writes: Write[] = []
   mock.env(on, ENV)
   on('agent.list', () => ({ value: [agentInfo({ id: 'a1', description: 'x', type: 'via:pi' })] }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
@@ -250,21 +457,21 @@ test('an interrupt: message aborts the running pi step, then runs on the same se
   const asked = new Promise<void>((resolve) => {
     interrupted = resolve
   })
-  on('fs.write', (_, e) => {
-    writes.push({ path: e.path, text: e.text })
-    if (e.text.includes('"interrupt"')) interrupted()
-    return { value: undefined }
-  })
-  on('process.spawn', async function* (_, e) {
-    spawns.push({ argv: [...e.argv], input: e.input, env: e.env })
-    if (spawns.length === 1) {
-      yield { stream: 'stdout' as const, text: `${OPENING.map((event) => JSON.stringify(event)).join('\n')}\n` }
-      await asked
+  const onLine = (line: string) => line.includes('"interrupt"') && interrupted()
+  child(
+    on,
+    async function* (_, e) {
+      spawns.push(e)
+      if (spawns.length === 1) {
+        yield { stream: 'stdout' as const, text: `${OPENING.map((event) => JSON.stringify(event)).join('\n')}\n` }
+        await asked
+        return { value: { code: 0, signal: null } }
+      }
+      yield { stream: 'stdout' as const, text: lines }
       return { value: { code: 0, signal: null } }
-    }
-    yield { stream: 'stdout' as const, text: lines }
-    return { value: { code: 0, signal: null } }
-  })
+    },
+    { onLine },
+  )
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
   const pending = run($)
   await clock.settle()
@@ -274,7 +481,7 @@ test('an interrupt: message aborts the running pi step, then runs on the same se
     success: true,
     message: 'Interrupting the running pi agent: it stops its current step, then takes this message.',
   })
-  expect(writes.find((w) => w.text.includes('"interrupt"'))?.text.split('\n')).toContain(JSON.stringify({ interrupt: 'stop and do C' }))
+  expect(spawns[0]?.lines).toContain(JSON.stringify({ interrupt: 'stop and do C' }))
   const { chunks, result } = await pending
   expect(spawns).toHaveLength(2)
   expect(spawns[1]?.argv).toEqual(spawns[0]?.argv)
@@ -293,7 +500,7 @@ test('a plain steer is still a steer, and only steers are named as undelivered',
   const writes: Write[] = []
   hang(on, spawns, writes)
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
-  const pending = run($)
+  const pending = runTurn($)
   await clock.settle()
   const sent = await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'interruption is fine, carry on', tool_use_id: 's' })
   expect(sent.result).toEqual({ success: true, message: 'Delivered to the running pi agent; pi reads it at its next step.' })
@@ -322,7 +529,7 @@ test('an interrupt that lands after pi finished keeps the answer and names the i
 })
 
 async function answeredAsk(ask: Ask, harness: string, answer: string) {
-  const inbox: Inbox = { name: harness, path: `${DATA}/inbox/${harness}-a1.jsonl`, files: `${DATA}/files/${harness}-a1`, lines: [] }
+  const inbox: Inbox = { name: harness, files: `${DATA}/files/${harness}-a1`, lines: [], pipe: opened() }
   const inboxes = new Map([['a1', inbox]])
   const shown: { question: string; labels: string[] }[] = []
   const writes: Write[] = []
@@ -334,10 +541,9 @@ async function answeredAsk(ask: Ask, harness: string, answer: string) {
         return answer
       },
     },
-    fs: {
-      write: async (path: string, text: string) => {
-        writes.push({ path, text })
-        return undefined
+    process: {
+      send: async ({ text }: { text: string }) => {
+        writes.push({ path: 'stdin', text })
       },
     },
   } as never
@@ -467,7 +673,7 @@ test('a pi select of six shows three choices and Deny, and a typed fifth name pi
   expect(asked.writes.at(-1)?.text).toContain(JSON.stringify({ answer: 'pi-3', optionId: 'choice-4' }))
 })
 
-test("a codex-style ask still shows its first allow and its deny in today's words", async () => {
+test('a codex-style ask shows its first allow, its always-allow and its deny', async () => {
   const asked = await answeredAsk(
     {
       id: '7-k1-1',
@@ -483,11 +689,74 @@ test("a codex-style ask still shows its first allow and its deny in today's word
     'codex',
     'Yes',
   )
-  expect(asked.shown).toEqual([{ question: 'codex wants to run `rm -rf build`. Allow it?', labels: ['Yes', 'No'] }])
+  expect(asked.shown).toEqual([{ question: 'codex wants to run `rm -rf build`. Allow it?', labels: ['Yes', 'Always', 'No'] }])
   expect(asked.writes.at(-1)?.text).toContain(JSON.stringify({ answer: '7-k1-1', optionId: 'approved' }))
 })
 
-test("another harness's ask keeps today's words, even with several allows or a dialog kind only pi gives", async () => {
+test("a harness's always-allow options are offered between its allow and its deny, and the pick goes back by its option id", async () => {
+  const asked = await answeredAsk(
+    {
+      id: '7-k1-4',
+      title: 'Run command',
+      kind: 'execute',
+      command: 'git status',
+      options: [
+        { optionId: 'approved', name: 'Yes', kind: 'allow_once' },
+        { optionId: 'approved-for-session', name: 'Always', kind: 'allow_always' },
+        { optionId: 'approved-cmd', name: 'Always for git', kind: 'allow_always' },
+        { optionId: 'abort', name: 'No', kind: 'reject_once' },
+      ],
+    },
+    'codex',
+    'Always for git',
+  )
+  expect(asked.shown[0]?.labels).toEqual(['Yes', 'Always', 'Always for git', 'No'])
+  expect(asked.writes.at(-1)?.text).toContain(JSON.stringify({ answer: '7-k1-4', optionId: 'approved-cmd' }))
+})
+
+test('a codex-style ask with three always-allow options shows only the first two of them', async () => {
+  const asked = await answeredAsk(
+    {
+      id: '7-k1-5',
+      title: 'Run command',
+      kind: 'execute',
+      command: 'git status',
+      options: [
+        { optionId: 'approved', name: 'Yes', kind: 'allow_once' },
+        { optionId: 'approved-for-session', name: 'Always', kind: 'allow_always' },
+        { optionId: 'approved-cmd', name: 'Always for git', kind: 'allow_always' },
+        { optionId: 'approved-forever', name: 'Always for everything', kind: 'allow_always' },
+        { optionId: 'abort', name: 'No', kind: 'reject_once' },
+      ],
+    },
+    'codex',
+    'Always for git',
+  )
+  expect(asked.shown[0]?.labels).toEqual(['Yes', 'Always', 'Always for git', 'No'])
+  expect(asked.writes.at(-1)?.text).toContain(JSON.stringify({ answer: '7-k1-5', optionId: 'approved-cmd' }))
+})
+
+test('an ask with an always-allow but no deny option still offers Deny, and picking it allows nothing', async () => {
+  const asked = await answeredAsk(
+    {
+      id: '7-k1-6',
+      title: 'Run command',
+      kind: 'execute',
+      command: 'make',
+      options: [
+        { optionId: 'once', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'always', name: 'Always allow', kind: 'allow_always' },
+      ],
+    },
+    'opencode',
+    'Deny',
+  )
+  expect(asked.shown[0]?.labels).toEqual(['Allow', 'Always allow', 'Deny'])
+  expect(asked.writes.at(-1)?.text).not.toContain('"optionId":"once"')
+  expect(asked.writes.at(-1)?.text).not.toContain('"optionId":"always"')
+})
+
+test("another harness's ask keeps today's words, even with several allows", async () => {
   const options = [
     { optionId: 'approved', name: 'Yes', kind: 'allow_once' },
     { optionId: 'approved-cmd', name: 'Yes for this command', kind: 'allow_once' },
@@ -495,12 +764,6 @@ test("another harness's ask keeps today's words, even with several allows or a d
   ]
   const several = await answeredAsk({ id: '7-k1-2', title: 'Run command', kind: 'execute', command: 'make', options }, 'codex', 'No')
   expect(several.shown).toEqual([{ question: 'codex wants to run `make`. Allow it?', labels: ['Yes', 'No'] }])
-  const claimed = await answeredAsk(
-    { id: '7-k1-3', title: 'Run command', kind: 'execute', command: 'make', dialog: 'select', message: 'Pick Yes.', options },
-    'codex',
-    'No',
-  )
-  expect(claimed.shown).toEqual([{ question: 'codex wants to run `make`. Allow it?', labels: ['Yes', 'No'] }])
 })
 
 test('a dialog whose question the harness closed is answered at once with no answers, though the person never answered', async () => {
@@ -513,4 +776,49 @@ test('a dialog whose question the harness closed is answered at once with no ans
   const shown = showQuestions(w, $, { questions: [question] } as never, person)
   stop.abort()
   expect(await shown).toEqual({ result: { questions: [question], answers: {} } })
+})
+
+test('an issued tag whose handed entry was under another inbox is refused, not steered', async () => {
+  const previous: Inbox = { name: 'codex', files: `${DATA}/files/codex-a1`, lines: [], pipe: opened() }
+  const inbox: Inbox = { ...previous, pipe: opened() }
+  const asked: Asked = {
+    name: 'target',
+    kind: 'choice',
+    title: 'Which target?',
+    header: 'codex',
+    choices: [
+      { value: 'staging', label: 'staging' },
+      { value: 'production', label: 'production' },
+    ],
+    required: true,
+  }
+  const handed: Handed = {
+    id: '7-k1-q1',
+    tag: 'q1',
+    inbox: previous,
+    harness: 'codex',
+    handed: [asked],
+    content: {},
+    send: { kind: 'send', to: 'main', summary: 'codex asks you a question', message: 'hand-off', question: '7-k1-q1' },
+    sent: 'toolu_via_send_t1_1',
+  }
+  const world = testWorld({
+    inboxes: new Map([['a1', inbox]]),
+    handed: new Map([['a1', [handed]]]),
+    tagCounts: new Map([['a1', 1]]),
+  })
+  const writes: Write[] = []
+  const $ = {
+    process: {
+      send: async ({ text }: { text: string }) => {
+        writes.push({ path: 'stdin', text })
+      },
+    },
+    agent: { list: async () => [] },
+  } as never
+  const next = async () => ({ result: { success: true, message: 'next' } })
+  const reply = await sendMessage(world, $, { to: 'a1', message: 'q1: Yes', tool_use_id: 't' } as never, next as never)
+  expect(reply).toEqual({ result: { success: false, message: 'Not passed on: q1 is no longer open.' } })
+  expect(world.handed.has('a1')).toBe(false)
+  expect(writes).toEqual([])
 })

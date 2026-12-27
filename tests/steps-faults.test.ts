@@ -1,5 +1,7 @@
 import type { TurnStepResult } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
+import { answerCall } from '../hooks/run/core/answer-call'
+import type { Job, Steps } from '../hooks/run/core/jobs'
 import * as steps from '../hooks/run/core/steps'
 
 async function finish(stream: ReturnType<typeof steps.pump>): Promise<TurnStepResult> {
@@ -16,12 +18,13 @@ test('a read that threw ends its step with an explicit answer, and is not kept',
       throw new Error('producer failed')
     })(),
   )
-  const world: steps.Steps = {
+  const world: Steps = {
     tool: 'mcp__plugin_via_step__step',
     spawns: new Map(),
     jobs: new Map([['fixture', job]]),
     calls: new Map(),
     handed: new Map(),
+    peers: new Map(),
   }
   const event = { turnId: 't1', index: 0, agentId: 'fixture' }
   const never = () => new Promise<void>(() => {})
@@ -40,19 +43,20 @@ test('a tool call waits on a silent harness through the bounded wait, and a fail
       return { turnId: 't1', index: 0, answer: '', toolUses: [], stopReason: 'end_turn' as const, usage: null }
     })(),
   )
-  const world: steps.Steps = {
+  const world: Steps = {
     tool: 'mcp__plugin_via_step__step',
     spawns: new Map(),
     jobs: new Map([['fixture', job]]),
     calls: new Map([['toolu_one', { agentId: 'fixture', id: 'one' }]]),
     handed: new Map(),
+    peers: new Map(),
   }
   let waits = 0
   const wait = () => {
     waits += 1
     return waits < 3 ? Promise.resolve() : Promise.reject(new Error('engine wait failed'))
   }
-  const answer = await steps.answerCall(world, {
+  const answer = await answerCall(world, {
     toolUseId: 'toolu_one',
     signal: new AbortController().signal,
     wait,
@@ -70,14 +74,15 @@ test('a tool call whose clock cannot be read ends its step as a failed wait does
       return { turnId: 't1', index: 0, answer: '', toolUses: [], stopReason: 'end_turn' as const, usage: null }
     })(),
   )
-  const world: steps.Steps = {
+  const world: Steps = {
     tool: 'mcp__plugin_via_step__step',
     spawns: new Map(),
     jobs: new Map([['fixture', job]]),
     calls: new Map([['toolu_one', { agentId: 'fixture', id: 'one' }]]),
     handed: new Map(),
+    peers: new Map(),
   }
-  const answer = await steps.answerCall(world, {
+  const answer = await answerCall(world, {
     toolUseId: 'toolu_one',
     signal: new AbortController().signal,
     wait: () => Promise.resolve(),
@@ -87,12 +92,13 @@ test('a tool call whose clock cannot be read ends its step as a failed wait does
   expect(steps.jobRunning(job)).toBe(false)
 })
 
-const fixture = (job: steps.Job, calls: steps.Steps['calls'] = new Map()): steps.Steps => ({
+const fixture = (job: Job, calls: Steps['calls'] = new Map()): Steps => ({
   tool: 'mcp__plugin_via_step__step',
   spawns: new Map(),
   jobs: new Map([['fixture', job]]),
   calls,
   handed: new Map(),
+  peers: new Map(),
 })
 
 test("a read that only Claude Code's wait saw fail still names the cause in the next step", async () => {
@@ -147,7 +153,7 @@ test('a run stopped while a tool call reads the clock answers that it ended, not
       reject = no
     })
   }
-  const answering = steps.answerCall(world, {
+  const answering = answerCall(world, {
     toolUseId: 'toolu_one',
     signal: new AbortController().signal,
     wait: () => Promise.resolve(),
@@ -184,7 +190,7 @@ test("a read that fails while a tool call reads the clock names the cause in the
       tick = resolve
     })
   }
-  const answering = steps.answerCall(world, {
+  const answering = answerCall(world, {
     toolUseId: 'toolu_one',
     signal: new AbortController().signal,
     wait: () => Promise.resolve(),
@@ -229,7 +235,7 @@ test('a run stopped while a tool call waits on it, whose read then fails, answer
     })(),
   )
   const world = fixture(job, new Map([['toolu_one', { agentId: 'fixture', id: 'one' }]]))
-  const answering = steps.answerCall(world, {
+  const answering = answerCall(world, {
     toolUseId: 'toolu_one',
     signal: new AbortController().signal,
     wait: () => new Promise<void>(() => {}),

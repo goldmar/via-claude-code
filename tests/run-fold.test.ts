@@ -1,8 +1,8 @@
 import { expect, test } from 'claude-code/testing'
 import type { Norm } from '../hooks/harness/core/norm'
+import type { Mark } from '../hooks/run/core/jobs'
 import { closeOpen, runState, take } from '../hooks/run/core/run-state'
 import type { StepChunk } from '../hooks/run/core/step'
-import type { Mark } from '../hooks/run/core/steps'
 
 function random(seed: number): () => number {
   let s = seed >>> 0
@@ -39,10 +39,12 @@ function events(seed: number): Norm[] {
 type Folded = { items: (StepChunk | Mark)[]; interrupts: number; input: Norm[] }
 
 function fold(seed: number): Folded {
-  const s = runState(0, undefined)
+  const s = runState(0)
   let interrupts = 0
   const input = events(seed)
-  const items = input.flatMap((event) => take(s, { name: 'fake', interrupted: () => (interrupts += 1), route: () => [] }, event))
+  const items = input.flatMap((event) =>
+    take(s, { name: 'fake', interrupted: () => (interrupts += 1), used: () => {}, route: () => [] }, event),
+  )
   return { items: [...items, ...closeOpen(s, 'end')], interrupts, input }
 }
 
@@ -67,8 +69,8 @@ test('an interrupt ends every open call as failed and tells the host once', () =
   for (const seed of seeds) {
     const { input, interrupts } = fold(seed)
     expect(interrupts).toBe(input.filter((e) => e.k === 'interrupted').length)
-    const s = runState(0, undefined)
-    const ports = { name: 'fake', interrupted: () => {}, route: () => [] }
+    const s = runState(0)
+    const ports = { name: 'fake', interrupted: () => {}, used: () => {}, route: () => [] }
     const open = new Set<string>()
     for (const event of input) {
       const out = take(s, ports, event)
@@ -94,11 +96,11 @@ test('a folded run says all its text, in order', () => {
 
 test('a folded run starts a new block when the kind changes or after a call or a new message, and only then', () => {
   for (const seed of seeds) {
-    const s = runState(0, undefined)
-    const ports = { name: 'fake', interrupted: () => {}, route: () => [] }
+    const s = runState(0)
+    const ports = { name: 'fake', interrupted: () => {}, used: () => {}, route: () => [] }
     let last: { kind: string; index: number } | undefined
     let boundary = false
-    for (const event of events(seed)) {
+    for (const event of events(seed).filter((e) => e.k !== 'steered')) {
       if (event.k === 'message') boundary = true
       for (const item of take(s, ports, event)) {
         if ('kind' in item && item.kind === 'call-start') boundary = true

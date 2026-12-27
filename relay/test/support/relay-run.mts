@@ -1,8 +1,9 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, watch, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, watch } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   ContentBlock,
   IdleStateUpdate,
@@ -13,7 +14,7 @@ import {
 import type { RelayKind, RelayLine, RelayLineOf } from '../../../hooks/harness/core/wire-relay.ts'
 import { backstop } from './backstop.mts'
 
-const relay = new URL('../../relay.mjs', import.meta.url).pathname
+const relay = fileURLToPath(new URL('../../relay.mjs', import.meta.url))
 
 export type Printed = RelayLine | UpdateSessionNotification
 export type ToolCallUpdate = Extract<SessionUpdate, { sessionUpdate: 'tool_call_update' }>
@@ -28,10 +29,9 @@ process.on('exit', () => {
 export function sandbox() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'relay-real-')))
   sandboxes.push(root)
-  const dirs = { root, home: join(root, 'home'), work: join(root, 'work'), inbox: join(root, 'inbox.jsonl') }
+  const dirs = { root, home: join(root, 'home'), work: join(root, 'work') }
   mkdirSync(dirs.home)
   mkdirSync(dirs.work)
-  writeFileSync(dirs.inbox, '')
   return dirs
 }
 
@@ -41,10 +41,12 @@ export type RelayOptions = {
   readonly env: Readonly<Record<string, string>>
   readonly cwd: string
   readonly backstopMs?: number
+  readonly writes?: number
+  readonly args?: readonly string[]
 }
 
-export function startRelay({ agent, prompt, env, cwd, backstopMs = 30_000 }: RelayOptions) {
-  const run = spawn('node', [relay, '--', ...agent], { cwd, env: { PATH: process.env.PATH, ...env } })
+export function startRelay({ agent, prompt, env, cwd, backstopMs = 30_000, writes = 1, args }: RelayOptions) {
+  const run = spawn('node', [relay, ...(args ?? ['--', ...agent])], { cwd, env: { PATH: process.env.PATH, ...env } })
   const events: Printed[] = []
   let partial = ''
   let stderr = ''
@@ -58,8 +60,12 @@ export function startRelay({ agent, prompt, env, cwd, backstopMs = 30_000 }: Rel
   })
   run.stderr.on('data', (data: Buffer) => {
     stderr += data
+    printed.emit('line')
   })
-  run.stdin.end(prompt)
+  run.stdin.on('error', () => {})
+  const request = `${JSON.stringify(prompt)}\n`
+  const size = Math.ceil(request.length / writes)
+  for (let at = 0; writes > 0 && at < request.length; at += size) run.stdin.write(request.slice(at, at + size))
   let kill = () => {}
   const cancel = backstop(backstopMs, () => {
     stderr += `\nstopped after ${backstopMs} ms`
@@ -99,6 +105,12 @@ export function startRelay({ agent, prompt, env, cwd, backstopMs = 30_000 }: Rel
     exited,
     until,
     stop: () => run.kill('SIGTERM'),
+    send: (value: unknown) => run.stdin.write(`${JSON.stringify(value)}\n`),
+    write: (text: string) => run.stdin.write(text),
+    end: () => run.stdin.end(),
+    leave: () => {
+      for (const pipe of [run.stdin, run.stdout, run.stderr]) pipe.destroy()
+    },
   }
 }
 
@@ -131,8 +143,6 @@ export const created = (path: string, ended?: Promise<unknown>) =>
       resolve()
     }
   })
-
-export const send = (inbox: string, value: unknown) => appendFileSync(inbox, `${JSON.stringify(value)}\n`)
 
 const isRelay = (e: Printed): e is RelayLine => typeof (e as { relay?: unknown }).relay === 'string'
 

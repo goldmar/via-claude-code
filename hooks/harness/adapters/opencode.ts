@@ -1,5 +1,4 @@
-import type { Choice } from '../../../types'
-import type { Adapter, Mode } from '../adapter'
+import type { Adapter, Choice, Mode } from '../adapter'
 import { relayEvents } from '../core/relay-events'
 import { type AcpSpec, acpForget, acpMode, acpStart, type Policy } from '../spec'
 
@@ -17,12 +16,14 @@ const READ = {
     todowrite: 'allow',
   },
 }
-export const OPENCODE: AcpSpec = {
+const OPENCODE: AcpSpec = {
   name: 'opencode',
   command: ['opencode', 'acp'],
   steer: 'prompt',
+  login: 'opencode auth login',
   modes: {
     readOnly: { policy: 'deny' },
+    plan: { policy: 'deny', config: { mode: 'plan' } },
     bypassPermissions: { policy: 'allow' },
     dontAsk: { policy: 'deny' },
     default: { policy: 'ask' },
@@ -34,28 +35,23 @@ export const OPENCODE: AcpSpec = {
 
 export function opencodeRun(choice: Choice, mode: Mode, agentId: string): { agent?: string; policy: Policy } {
   const { policy } = acpMode(OPENCODE, choice.tools === 'read', mode)
-  return choice.tools === 'read' || mode === 'plan' ? { agent: `via-read-${agentId}`, policy } : { policy }
+  return choice.tools === 'read' ? { agent: `via-read-${agentId}`, policy } : { policy }
 }
 
 export const opencode = {
   name: 'opencode',
   bin: 'opencode',
-  about: "OpenCode CLI agent: any provider's model, including OpenCode's free ones, own tools (edits files).",
+  about: "OpenCode CLI agent: any provider's model, including OpenCode's free ones, with its own tools (it edits files).",
   catalogue: { argv: ['opencode', 'models'], ids: (stdout: string) => stdout.split('\n').map((line) => line.trim()) },
   readOnly: 'enforced',
-  tools: ['read', 'write'],
+  plan: 'native',
+  tools: ['read'],
   thinking: 'offered',
   options: true,
-  steer: true,
+  forks: 'in place',
   defaultModel: false,
   models: 'opencode models lists them.',
-  relay: {},
-  unsafeReadOnly: {
-    folder: '.opencode',
-    harmless: ['bin', '.gitignore'],
-    why: 'opencode loads plugins, tools and config from .opencode on every run, before any permission applies',
-  },
-  start: ({ choice, prompt, session, root, inbox, files, mode, agentId }) => {
+  start: ({ choice, prompt, session, root, steering, files, mode, agentId, fork }) => {
     const run = opencodeRun(choice, mode, agentId)
     const injected: Record<string, string> = run.agent
       ? { OPENCODE_CONFIG_CONTENT: JSON.stringify({ lsp: false, agent: { [run.agent]: READ } }) }
@@ -65,13 +61,17 @@ export const opencode = {
       prompt,
       readOnly: choice.tools === 'read',
       mode,
-      inbox,
+      steering,
       files,
       session,
       model: choice.model,
       thinking: choice.thinking,
       options: choice.config,
-      ...(run.agent ? { config: { mode: run.agent }, env: { ...injected, OPENCODE_DISABLE_PROJECT_CONFIG: '1' } } : {}),
+      ...(run.agent
+        ? { config: { mode: run.agent }, env: { ...injected, OPENCODE_DISABLE_PROJECT_CONFIG: '1' } }
+        : fork?.readOnly && mode !== 'plan'
+          ? { config: { mode: null } }
+          : {}),
     })
   },
   reopen: {
@@ -86,5 +86,4 @@ export const opencode = {
   },
   forget: { request: ({ root, session }) => acpForget(OPENCODE, { root, session }) },
   events: () => relayEvents('opencode'),
-  model: () => undefined,
 } as const satisfies Adapter

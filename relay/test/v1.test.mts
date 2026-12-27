@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable'
 import type * as v1 from '@agentclientprotocol/sdk/unstable'
-import { type OpenedSession, translator } from '../src/v1.mts'
+import { type OpenedSession, translator } from '../src/core/v1.mts'
 
 const SESSION = 'session-1'
 const CHILD = 'session-2'
@@ -632,11 +632,13 @@ test('a v1 available_commands_update gives each command and its input the v2 typ
   ])
 })
 
-test('a v1 cursor_update and prompt_suggestions_update pass through unchanged', () => {
+test('a v1 cursor_update, session_rewound and prompt_suggestions_update pass through unchanged', () => {
   const t = translator()
   const cursor = both({ sessionUpdate: 'cursor_update', cursorId: 'cursor-1' })
+  const rewound = both({ sessionUpdate: 'session_rewound', cursorId: 'cursor-1' })
   const suggestions = both({ sessionUpdate: 'prompt_suggestions_update', suggestions: [{ prompt: [text('Run the tests')] }] })
   assert.deepEqual(t.update(heard(cursor)), [said(cursor)])
+  assert.deepEqual(t.update(heard(rewound)), [said(rewound)])
   assert.deepEqual(t.update(heard(suggestions)), [said(suggestions)])
 })
 

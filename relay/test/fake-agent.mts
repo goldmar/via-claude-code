@@ -1,12 +1,19 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { appendFileSync } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { Readable, Writable } from 'node:stream'
 import * as acp from '@agentclientprotocol/sdk/unstable'
+import { type HangUp, hangUp } from './support/hang-up.mts'
 import { PNG } from './support/png.mts'
+import { tether } from './support/tether.mts'
 
 const echo = process.env.FAKE_ECHO === '1'
 const log = (what: string) => process.env.FAKE_LOG && appendFileSync(process.env.FAKE_LOG, `${what}\n`)
+const relaySettings = Object.keys(process.env).filter((key) => key.startsWith('RELAY_'))
+if (process.env.FAKE_LOG_ENV) log(`env ${relaySettings.sort().join(',')}`)
 let offered: acp.ClientCapabilities | undefined
+const mcp = new acp.McpOverAcpCaller({ clientInfo: { name: 'fake-agent', version: '1' } })
+let acpServers: acp.McpServerAcpDeclaration[] = []
 const select = (id: string, category: string, currentValue: string, values: readonly string[]): acp.SessionConfigOption => ({
   id,
   name: id,
@@ -26,22 +33,39 @@ const OPTIONS = process.env.FAKE_OPTIONS === 'plain' ? ALL_OPTIONS.filter((o) =>
 let release: (() => void) | undefined
 const CANCELLED_USAGE: acp.Usage = { totalTokens: 5, inputTokens: 3, outputTokens: 2 }
 let prompts = 0
+const released = async (fifo: string) => {
+  const handle = await open(fifo, 'r')
+  try {
+    await handle.read(Buffer.alloc(1), 0, 1)
+  } finally {
+    await handle.close()
+  }
+}
+if (process.env.FAKE_INIT) log(`started ${process.pid}`)
 const STOPS = ['end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled'] as const satisfies readonly acp.StopReason[]
 await acp
   .agent()
-  .onRequest(acp.methods.agent.initialize, (ctx) => {
+  .onNotification(acp.methods.agent.mcp.message, mcp.handleNotification)
+  .onRequest(acp.methods.agent.initialize, async (ctx) => {
+    if (process.env.FAKE_INIT === 'never') await new Promise<never>(() => {})
+    if (process.env.FAKE_INIT === 'hold') await released(String(process.env.FAKE_RELEASE))
     offered = ctx.params.clientCapabilities
     const closing = process.env.FAKE_CLOSE === 'resume' ? { close: {}, resume: {} } : process.env.FAKE_CLOSE ? { close: {} } : {}
     const titled = process.env.FAKE_TITLE ? { ...closing, title: {} } : closing
     const forgets = process.env.FAKE_DELETE
     const sessionCapabilities = !forgets
-      ? titled
+      ? { ...titled, ...(process.env.FAKE_FORK ? { fork: {} } : {}) }
       : forgets === 'archive' || forgets === 'gone'
         ? { ...titled, list: {}, archive: {}, delete: {} }
         : { ...titled, delete: {} }
     return {
       protocolVersion: ctx.params.protocolVersion,
-      agentCapabilities: { loadSession: true, promptCapabilities: { image: echo }, sessionCapabilities },
+      agentCapabilities: {
+        loadSession: true,
+        promptCapabilities: { image: echo },
+        sessionCapabilities,
+        mcpCapabilities: { ...(process.env.FAKE_HTTP ? { http: true } : {}), ...(process.env.FAKE_ACP ? { acp: true } : {}) },
+      },
     }
   })
   .onRequest(acp.methods.agent.session.load, async (ctx) => {
@@ -56,11 +80,27 @@ await acp
       })
     return {}
   })
-  .onRequest(acp.methods.agent.session.new, () => {
+  .onRequest(acp.methods.agent.session.fork, (ctx) => {
+    log(`fork ${ctx.params.sessionId}`)
+    return { sessionId: 's1' }
+  })
+  .onRequest(acp.methods.agent.session.new, (ctx) => {
     if (process.env.FAKE_DELETE) log('new')
+    if (process.env.FAKE_MCP) log(`mcp ${JSON.stringify(ctx.params.mcpServers)}`)
+    acpServers = ctx.params.mcpServers.filter(acp.isMcpServerAcp)
+    if (process.env.FAKE_MCP) log(`peer-env ${JSON.stringify({ url: process.env.VIA_PEER_URL, token: process.env.VIA_PEER_TOKEN })}`)
+    if (process.env.FAKE_MCP) log(`peer-args ${JSON.stringify(process.argv.slice(2))}`)
     return {
       sessionId: 's1',
       ...(process.env.FAKE_OPTIONS ? { configOptions: OPTIONS } : {}),
+      ...(process.env.FAKE_MODES
+        ? {
+            modes: {
+              currentModeId: 'ask',
+              availableModes: process.env.FAKE_MODES.split(',').map((id) => ({ id, name: id })),
+            },
+          }
+        : {}),
       ...(process.env.FAKE_BANNER ? { _meta: { piAcp: { startupInfo: process.env.FAKE_BANNER } } } : {}),
     }
   })
@@ -91,6 +131,7 @@ await acp
   })
   .onRequest(acp.methods.agent.session.close, async () => {
     log('close')
+    if (process.env.FAKE_CLOSE === 'exit') process.exit(0)
     if (process.env.FAKE_CLOSE === 'fail') throw acp.RequestError.internalError({ details: 'could not close the session' })
     if (process.env.FAKE_CLOSE === 'never') await new Promise<never>(() => {})
     return {}
@@ -104,6 +145,7 @@ await acp
     if (process.env.FAKE_HANG !== 'stubborn') release?.()
   })
   .onRequest(acp.methods.agent.session.prompt, async (ctx) => {
+    if (process.env.FAKE_INIT) log(`prompt ${ctx.params.prompt.map((b) => (b.type === 'text' ? b.text : b.type)).join('')}`)
     if (process.env.FAKE_LEFTOVER === '1' || process.env.FAKE_LEFTOVER === 'session') {
       const leftover = spawn('sh', ['-c', 'trap "" TERM; exec sleep 30'], {
         stdio: 'ignore',
@@ -116,12 +158,30 @@ await acp
         if (ps.status !== 0 || ps.stdout.trim() === 'sleep') break
       }
     }
+    if (process.env.FAKE_ACP_CALLS) {
+      for (const args of JSON.parse(process.env.FAKE_ACP_CALLS) as ({ tool?: string; session?: string } & Record<string, unknown>)[]) {
+        const outcome = await mcp.request(
+          ctx.client,
+          String(acpServers[0]?.serverId),
+          'tools/call',
+          { name: args.tool ?? 'message', arguments: args.tool === undefined ? { to: args.to, message: args.message } : {} },
+          args.session === undefined ? undefined : { sessionId: args.session },
+        )
+        await ctx.client.notify(acp.methods.client.session.update, {
+          sessionId: 's1',
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `acp ${JSON.stringify(outcome)}` } },
+        })
+      }
+      return { stopReason: 'end_turn' }
+    }
     if (process.env.FAKE_HANG) log('prompt')
     if (process.env.FAKE_HANG && (process.env.FAKE_HANG !== 'once' || prompts++ === 0)) {
+      if (process.env.FAKE_TETHER) await tether(process.env.FAKE_TETHER)
       await ctx.client.notify(acp.methods.client.session.update, {
         sessionId: 's1',
         update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'holding' } },
       })
+      if (process.env.FAKE_HANG_UP) hangUp(process.env.FAKE_HANG_UP as HangUp)
       await new Promise<void>((resolve) => {
         release = resolve
       })

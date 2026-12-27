@@ -1,7 +1,8 @@
 import type { EngineInterface } from 'claude-code'
 import { dataDir } from '../shared/data'
 import type { Adapter } from './adapter'
-import { lockedVersion } from './core/lock'
+import { lockedVersion, NPM_FLAGS, npmWhy, PINNED_FILES } from './core/lock'
+import { pathCandidates } from './core/path'
 
 type Engine = Pick<EngineInterface, 'process' | 'env' | 'fs' | 'plugin'>
 export type Installs = {
@@ -9,18 +10,20 @@ export type Installs = {
   installs: Map<string, Promise<string>>
 }
 
-function isFile($: Engine, path: string): Promise<boolean> {
+function isFile($: Pick<Engine, 'fs'>, path: string): Promise<boolean> {
   return $.fs.stat(path).then(
     (s) => s.kind === 'file',
     () => false,
   )
 }
 
-const PINNED = ['package.json', 'package-lock.json']
 const INSTALLED = 'installed'
 const STAGING = '.staging-'
 
-async function pinOf($: Engine, install: { readonly package: string; readonly folder: string }): Promise<string | undefined> {
+export async function pinOf(
+  $: Pick<Engine, 'fs' | 'plugin'>,
+  install: { readonly package: string; readonly folder: string },
+): Promise<string | undefined> {
   const text = await $.fs.read(`${$.plugin.root}/${install.folder}/package-lock.json`).catch(() => undefined)
   return text === undefined ? undefined : lockedVersion(text, install.package)
 }
@@ -54,8 +57,6 @@ type Target = {
   readonly done: string
   readonly pin: string
 }
-
-const FLAGS = ['--ignore-scripts', '--omit=optional', '--no-audit', '--no-fund']
 
 function stagingTarget(target: Target): Target {
   const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
@@ -93,10 +94,11 @@ async function place($: Engine, target: Target, staged: Target): Promise<void> {
 async function prepared($: Engine, target: Target): Promise<string[]> {
   if (target.latest) {
     await $.fs.write(`${target.dir}/package.json`, '{ "private": true }\n')
-    return ['npm', 'install', ...FLAGS, `${target.install.package}@latest`]
+    return ['npm', 'install', ...NPM_FLAGS, `${target.install.package}@latest`]
   }
-  for (const file of PINNED) await $.fs.write(`${target.dir}/${file}`, await $.fs.read(`${$.plugin.root}/${target.install.folder}/${file}`))
-  return ['npm', 'ci', ...FLAGS]
+  for (const file of PINNED_FILES)
+    await $.fs.write(`${target.dir}/${file}`, await $.fs.read(`${$.plugin.root}/${target.install.folder}/${file}`))
+  return ['npm', 'ci', ...NPM_FLAGS]
 }
 
 async function installed($: Engine, target: Target): Promise<string> {
@@ -109,7 +111,7 @@ async function installed($: Engine, target: Target): Promise<string> {
   if (ran.exitCode !== 0 && target.latest && (await isFile($, target.entry))) return target.entry
   if (ran.exitCode !== 0) {
     if (!target.latest) await removeFolder($, staged.dir)
-    throw new Error(ran.stderr.trim().split('\n').slice(-3).join(' ') || `npm ci exited with ${ran.exitCode}`)
+    throw new Error(npmWhy(ran.stderr) || `npm ci exited with ${ran.exitCode}`)
   }
   if (target.latest) return target.entry
   await $.fs.write(staged.done, '')
@@ -126,7 +128,7 @@ export async function relayReady(world: Installs, $: Engine, adapter: Adapter, l
   const [version, typescript] = (await world.node)?.split(' ') ?? []
   if (typescript !== 'strip' && typescript !== 'transform')
     return `via needs a Node that runs TypeScript by default, 22.18 or later (23.6 or later on Node 23), on PATH to run ${adapter.name}${version ? `, not ${version}` : ''}. Install a current Node LTS and restart Claude Code.`
-  const install = adapter.relay?.install
+  const install = adapter.install
   if (!install) return {}
   const name = install.package.split('/').at(-1) as string
   const data = await dataDir($)
@@ -151,4 +153,10 @@ export async function relayReady(world: Installs, $: Engine, adapter: Adapter, l
       return `${adapter.name} could not install ${latest ? `${name}@latest` : pin} (npm ci): ${String((error as { message?: unknown })?.message ?? error)}`
     },
   )
+}
+
+export async function onPath($: Pick<EngineInterface, 'env' | 'fs'>, bin: string): Promise<boolean> {
+  const candidates = pathCandidates(bin, (await $.env.get('PATH')) ?? '', await $.env.get('PATHEXT'))
+  const found = await Promise.all(candidates.map((candidate) => isFile($, candidate)))
+  return found.includes(true)
 }

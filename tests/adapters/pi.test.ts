@@ -1,6 +1,8 @@
+import type { AgentInfo } from 'claude-code'
 import { expect, mock, type TestBody, test } from 'claude-code/testing'
-import { PI } from '../../hooks/harness/adapters/pi'
+import { PI, pi } from '../../hooks/harness/adapters/pi'
 import { acpMode } from '../../hooks/harness/spec'
+import { child } from '../child'
 import { bottom, ENV, expectPiSpawn, idle, ROOT, run, runTurn, type Spawn, STEP, type Write } from '../helpers'
 
 type TestOn = Parameters<TestBody>[1]
@@ -38,11 +40,11 @@ function arrange(
   on: TestOn,
   spawns: Spawn[],
   out: { stdout?: string; stderr?: string; code?: number } = { stdout: lines(CAPTURED) },
-  o: { version?: string; second?: string; writes?: Write[] } = {},
+  o: { version?: string; second?: string; writes?: Write[]; effort?: AgentInfo['effort'] } = {},
 ) {
-  const store = bottom(on, o.writes, ENV, o.version)
+  const store = bottom(on, o.writes, ENV, o.version, o.effort)
   on('session.messages', () => ({ value: [] }))
-  on('process.spawn', async function* (_, e) {
+  child(on, async function* (_, e) {
     spawns.push({ argv: [...e.argv], input: e.input, env: e.env })
     const text = spawns.length === 1 ? out.stdout : (o.second ?? out.stdout)
     if (text) yield { stream: 'stdout' as const, text }
@@ -54,8 +56,8 @@ function arrange(
 
 test('a prompt starting with @ reaches pi as the message, not as a file argument', async ($, on) => {
   const spawns: Spawn[] = []
-  arrange(on, spawns)
-  await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'model: openrouter/kimi\nthinking: high\n@README.md summarise this' })
+  arrange(on, spawns, undefined, { effort: 'high' })
+  await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'model: openrouter/kimi\n@README.md summarise this' })
   await runTurn($)
   expect(spawns[0]?.argv.some((arg) => arg.startsWith('@'))).toBe(false)
   expectPiSpawn(spawns[0], ROOT, { model: 'openrouter/kimi', thinking: 'high' })
@@ -94,7 +96,7 @@ test('a read-only tool list sets VIA_PI_NA on the wrapper; a list with a writing
   expect(spawns[1]?.env?.VIA_PI_NA).toBeUndefined()
 })
 
-test('no tools line sets no wrapper env', async ($, on) => {
+test('no tools line and peer messages off sets no wrapper env', async ($, on) => {
   const spawns: Spawn[] = []
   arrange(on, spawns)
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
@@ -104,6 +106,9 @@ test('no tools line sets no wrapper env', async ($, on) => {
   expect(spawns[0]?.env?.VIA_PI_TOOLS).toBeUndefined()
   expect(spawns[0]?.env?.VIA_PI_NA).toBeUndefined()
   expect(spawns[0]?.env?.PI_SKIP_VERSION_CHECK).toBe('1')
+  expect(spawns[0]?.env?.RELAY_DIALOGS).toBe('pi-ui-')
+  expect(spawns[0]?.env?.RELAY_ASYNC_ASKS).toBeUndefined()
+  expect(spawns[0]?.env?.RELAY_LOGIN).toBe('pi auth login <provider>')
 })
 
 test('pi has no agent modes: read-only, plan and dontAsk deny, bypassPermissions allows, every other mode asks', () => {
@@ -170,13 +175,14 @@ test('the session the relay reports is saved and resumed, without replaying its 
   expect(chunks.some((c) => c.kind === 'text' && c.text.includes('Skills'))).toBe(false)
 })
 
-test('a pi record with a report but no session, as records from before sessions were stored are, resumes pi-a1', async ($, on) => {
+test('a pi record with no session starts a new pi session, whatever else it holds', async ($, on) => {
   const spawns: Spawn[] = []
   const store = arrange(on, spawns)
   store.seed('a1', { report: 'an old answer' })
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
   await runTurn($)
-  expectPiSpawn(spawns[0], ROOT, { session: 'pi-a1' })
+  expectPiSpawn(spawns[0], ROOT)
+  expect(spawns[0]?.env?.RELAY_SESSION).toBeUndefined()
 })
 
 test('a new pi agent whose first turn fails before a session starts its second turn with no session to resume', async ($, on) => {
@@ -194,7 +200,7 @@ test('a new pi agent whose first turn fails before a session starts its second t
     background: true,
     fork: false,
   })
-  await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'pi-thinking: extreme\ngo' })
+  await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'pi-tools: read bash\ngo' })
   await runTurn($)
   expect(spawns).toHaveLength(0)
   await $.turn.start({ turnId: 't2', agentId: 'a1', text: 'go' })
@@ -258,4 +264,25 @@ test("an edit's row shows its changed lines under its path", async ($, on) => {
   const { calls, result } = await runTurn($)
   expect(calls).toEqual([{ result: 'a.txt\n- world\n+ there' }])
   expect(result.answer).toBe('done\n\n— answered by pi, openrouter/kimi')
+})
+
+test(
+  'no tools line with peer messages on runs pi through the wrapper, which loads the peer extension',
+  { options: { peerMessages: true } },
+  async ($, on) => {
+    const spawns: Spawn[] = []
+    arrange(on, spawns)
+    await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
+    await runTurn($)
+    expectPiSpawn(spawns[0], ROOT, { peer: true })
+    expect(spawns[0]?.env?.PI_ACP_PI_COMMAND).toBe(`${ROOT}/relay/pi-tools.sh`)
+    expect(spawns[0]?.env?.VIA_PI_TOOLS).toBeUndefined()
+  },
+)
+
+test('forgetting a pi agent has the pinned pi-acp delete its session', () => {
+  expect(pi.forget.request({ root: ROOT, session: SID, installed: '/acp/index.js' })).toEqual({
+    argv: ['node', `${ROOT}/relay/relay.mjs`, '--', 'node', '/acp/index.js'],
+    env: { RELAY_DELETE: SID },
+  })
 })

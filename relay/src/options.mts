@@ -1,4 +1,5 @@
-import type { Shell } from './relay.mts'
+import { env } from './env.mts'
+import type { Shell } from './shell.mts'
 
 type Fail = Shell['fail']
 type Choice = { readonly value: string }
@@ -13,13 +14,19 @@ export type Surface = {
   readonly set: (configId: string, value: unknown) => Promise<void>
 }
 
+export type Tuning = {
+  readonly modeId: string | undefined
+  readonly options: Record<string, unknown>
+  readonly extra: Record<string, unknown>
+}
+
 const TUNING = ['model_config', 'speed']
 
 export const isReserved = (id: string, category: unknown): boolean => !TUNING.includes(String(category)) || id === 'mode' || id === 'model'
 
-export const envObject = (name: 'RELAY_CONFIG' | 'RELAY_OPTIONS', fail: Fail): Record<string, unknown> => {
+const envObject = (name: 'RELAY_CONFIG' | 'RELAY_OPTIONS' | 'RELAY_SESSION_META', fail: Fail): Record<string, unknown> => {
   try {
-    return JSON.parse(process.env[name] || '{}') as Record<string, unknown>
+    return JSON.parse(env[name] || '{}') as Record<string, unknown>
   } catch {
     return fail(`${name} is not a JSON object`)
   }
@@ -61,4 +68,14 @@ const tuneOne = async (surface: Surface, configId: string, value: unknown): Prom
 export const tune = async (surface: Surface, options: Record<string, unknown>, extra: Record<string, unknown>): Promise<void> => {
   for (const [configId, value] of Object.entries(options)) await tuneOne(surface, configId, value)
   for (const [configId, value] of Object.entries(extra)) await surface.set(configId, value)
+}
+
+export const sessionMeta = (fail: Fail): { _meta?: Record<string, unknown> } =>
+  env.RELAY_SESSION_META ? { _meta: envObject('RELAY_SESSION_META', fail) } : {}
+
+export const readTuning = (shell: Shell): Tuning => {
+  const modeId = env.RELAY_AGENT_MODE
+  const extra = envObject('RELAY_CONFIG', shell.fail)
+  const options = envObject('RELAY_OPTIONS', shell.fail)
+  return { modeId, options, extra }
 }

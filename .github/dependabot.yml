@@ -20,6 +20,13 @@ updates:
       minor-and-patch:
         update-types: ["minor", "patch"]
   - package-ecosystem: npm
+    directory: /relay/claude-agent-acp
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]
+  - package-ecosystem: npm
     directory: /relay/pi-acp
     schedule:
       interval: weekly
@@ -29,6 +36,11 @@ updates:
   # The Codex version CI's harnesses job tests with: via runs the person's own, usually the latest.
   - package-ecosystem: npm
     directory: /ci/codex
+    schedule:
+      interval: weekly
+  # The oh-my-pi version CI's harnesses job tests with, and the Bun it runs on.
+  - package-ecosystem: npm
+    directory: /ci/omp
     schedule:
       interval: weekly
   # The OpenCode version CI's harnesses job tests with, as an image tag (the job downloads its release).

@@ -1,11 +1,9 @@
 import type { Norm } from '../../harness/core/norm'
+import type { Mark } from '../../run/core/jobs'
 import type { Timer } from '../../run/core/step'
-import { CHILD_CALL, type Mark } from '../../run/core/steps'
 
 type Queued =
-  | Norm
-  | { readonly k: 'end'; readonly failure?: string; readonly cancelled?: boolean }
-  | { readonly k: 'spawn'; readonly child: string }
+  Norm | { readonly k: 'end'; readonly failure?: string; readonly cancelled?: boolean } | { readonly k: 'spawn'; readonly child: string }
 export type Channel = {
   readonly key: string
   readonly type: string
@@ -26,7 +24,7 @@ export type Children = {
   parents: Map<string, string>
 }
 
-export const put = (channel: Channel, item: Queued) => {
+const put = (channel: Channel, item: Queued) => {
   channel.queue.push(item)
   channel.wake?.()
 }
@@ -118,36 +116,6 @@ export function spawnMark(channel: Channel): Extract<Mark, { kind: 'spawn' }> {
   }
 }
 
-const FRAMING = [
-  '[SYSTEM NOTIFICATION',
-  'This is an automated background-task event',
-  'Do NOT interpret this as user',
-  'No human input has been received',
-  'Another Claude session sent a message',
-  'That "other Claude session" is an agent',
-]
-
-export function woken(text: string, nested: ReadonlyMap<string, unknown>): string | undefined {
-  let found = false
-  const rest = text
-    .replace(/<task-notification>[\s\S]*?<\/task-notification>/g, (block) => {
-      if (!block.includes(CHILD_CALL)) return block
-      found = true
-      return ''
-    })
-    .replace(/<agent-message\s+from="([^"]+)"[^>]*>[\s\S]*?<\/agent-message>/g, (block, from: string) => {
-      if (!nested.has(from)) return block
-      found = true
-      return ''
-    })
-  if (!found) return undefined
-  return rest
-    .split('\n')
-    .filter((line) => !FRAMING.some((frame) => line.startsWith(frame)))
-    .join('\n')
-    .trim()
-}
-
 export function closeChildren(world: Children, agentId: string, failure?: string): void {
   for (const key of world.parents.keys()) if (key.startsWith(`${agentId}/`)) world.parents.delete(key)
   for (const [key, channel] of world.channels) {
@@ -176,3 +144,6 @@ export async function waitChild(world: Children, key: string, after: (wake: () =
     timer?.cancel()
   }
 }
+
+export const nestedFor = (nested: ReadonlyMap<string, string>, owner: string, child: string): string | undefined =>
+  [...nested].reverse().find(([, key]) => key.startsWith(`${owner}/${child}#`))?.[0]

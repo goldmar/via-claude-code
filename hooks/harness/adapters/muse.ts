@@ -2,7 +2,7 @@ import type { Adapter } from '../adapter'
 import { relayEvents } from '../core/relay-events'
 import { type AcpSpec, acpStart } from '../spec'
 
-export const MUSE: AcpSpec = {
+const MUSE: AcpSpec = {
   name: 'muse',
   command: ['muse', 'acp'],
   steer: 'prompt',
@@ -19,8 +19,7 @@ export const MUSE: AcpSpec = {
 export const muse = {
   name: 'muse',
   bin: 'muse',
-  about:
-    "Muse CLI agent: Meta's Muse models on your own Muse login, own tools in Muse's sandbox (none in bypass mode; read-only with tools: read).",
+  about: "Muse CLI agent: Meta's Muse models on the user's Muse login, with its own tools in Muse's sandbox.",
   catalogue: {
     argv: ['muse', 'exec', '--list-models'],
     ids: (stdout: string) =>
@@ -41,29 +40,25 @@ export const muse = {
     },
   },
   readOnly: 'enforced',
-  tools: ['read', 'write'],
+  tools: ['read'],
   thinking: [],
-  steer: true,
   defaultModel: false,
   models: 'muse exec --list-models lists them.',
-  relay: {},
   unsafeReadOnly: {
     folder: '.mcp.json',
-    harmless: [],
     why: "muse loads this project's MCP servers from .mcp.json at session start when the folder is trusted, and they run before any permission applies",
   },
-  start: ({ choice, prompt, session, root, inbox, files, mode }) =>
+  start: ({ choice, prompt, session, root, steering, files, mode }) =>
     acpStart(MUSE, {
       root,
       prompt,
       readOnly: choice.tools === 'read',
       mode,
-      inbox,
+      steering,
       files,
       session,
       model: choice.model,
     }),
   reopen: { argv: (session) => ['muse', 'resume', session], midRun: false },
   events: () => relayEvents('muse'),
-  model: () => undefined,
 } as const satisfies Adapter

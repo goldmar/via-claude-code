@@ -1,5 +1,6 @@
 import type { Plugin, TestBody } from 'claude-code/testing'
 import type { RelayLine } from '../hooks/harness/core/wire-relay'
+import { child } from './child'
 
 type On = Parameters<TestBody>[1]
 
@@ -15,7 +16,7 @@ export type Script = { name: string; segments: readonly Segment[]; code: number 
 
 const relayLine = (line: RelayLine): unknown => line
 const update = (sessionUpdate: Record<string, unknown>): unknown => ({ sessionId: SESSION, update: sessionUpdate })
-export const titleOf = (id: string) => `run ${id}`
+const titleOf = (id: string) => `run ${id}`
 
 export const session = (): Piece => ({
   lines: [relayLine({ relay: 'session', sessionId: SESSION, cwd: '/repo' }), relayLine({ relay: 'steered' })],
@@ -64,7 +65,7 @@ export function relay(on: On, script: Script): Relay {
   let pulled = 0
   let over = false
   let gate: (() => void) | undefined
-  on('process.spawn', async function* (_, _e, next) {
+  child(on, async function* (_, _e, next) {
     for (const [k, part] of script.segments.entries()) {
       if (k >= opened) {
         const isOpen = await new Promise<boolean>((resolve) => {

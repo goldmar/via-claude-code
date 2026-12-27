@@ -1,12 +1,17 @@
-import type { AgentInfo, SessionMessage, TurnStepChunk } from 'claude-code'
+import type { AgentInfo, SessionMessage, TurnStepChunk, TurnStepInput } from 'claude-code'
 import { expect, mock, type TestBody } from 'claude-code/testing'
 import type { AgentRecord } from '../hooks/agents/record'
 import type { World } from '../hooks/world'
+import { type ChildOptions, child, type Spawn } from './child'
+import { Versioned } from './store'
 
 type TestDollar = Parameters<TestBody>[0]
-type TestOn = Parameters<TestBody>[1]
+export type TestOn = Parameters<TestBody>[1]
 
-export const agentInfo = (agent: Pick<AgentInfo, 'id' | 'description' | 'type'>): AgentInfo => {
+export const agentInfo = (
+  agent: Pick<AgentInfo, 'id' | 'description' | 'type'> &
+    Partial<Pick<AgentInfo, 'effort' | 'cwd' | 'startTime' | 'parentId' | 'taskStatus'>>,
+): AgentInfo => {
   const info = {
     status: 'running' as const,
     kind: 'local_agent' as const,
@@ -29,13 +34,11 @@ export const STUB = {
   about: 'stub CLI agent.',
   readOnly: 'none',
   thinking: ['low', 'high'],
-  steer: false,
   defaultModel: false,
 } as const
-export type Spawn = { argv: string[]; input: string | undefined; env?: Record<string, string> }
+export type { Spawn }
 export type Write = { path: string; text: string }
-const AGENT = agentInfo({ id: 'a1', description: 'x', type: 'via:pi' })
-export const PI_SESSION = 'pi-a1'
+const PI_SESSION = 'pi-a1'
 const chunk = (text: string) => ({
   sessionId: PI_SESSION,
   update: { content: { type: 'text', text }, messageId: 'msg_1', sessionUpdate: 'agent_message_chunk' },
@@ -51,7 +54,7 @@ const EVENTS = [
   { relay: 'done', stopReason: 'end_turn' },
 ]
 
-export async function run($: TestDollar, step: typeof STEP = STEP) {
+export async function run($: TestDollar, step: TurnStepInput = STEP) {
   const chunks: TurnStepChunk[] = []
   const stream = $.turn.step(step)
   for (;;) {
@@ -61,7 +64,7 @@ export async function run($: TestDollar, step: typeof STEP = STEP) {
   }
 }
 
-export async function runTurn($: TestDollar, step: typeof STEP = STEP) {
+export async function runTurn($: TestDollar, step: TurnStepInput = STEP) {
   const chunks: TurnStepChunk[] = []
   const calls: unknown[] = []
   for (let index = step.index; ; index += 1) {
@@ -76,7 +79,13 @@ export async function runTurn($: TestDollar, step: typeof STEP = STEP) {
   }
 }
 
-export type PiChoice = { readonly model?: string; readonly thinking?: string; readonly tools?: string; readonly session?: string }
+export type PiChoice = {
+  readonly model?: string
+  readonly thinking?: string
+  readonly tools?: string
+  readonly session?: string
+  readonly peer?: true
+}
 const PI_READ_TOOLS = new Set(['read', 'grep', 'find', 'ls'])
 
 export function expectPiSpawn(spawn: Spawn | undefined, root: string, choice: PiChoice = {}) {
@@ -84,16 +93,18 @@ export function expectPiSpawn(spawn: Spawn | undefined, root: string, choice: Pi
   expect(spawn?.argv).toEqual(['node', `${root}/relay/relay.mjs`, '--', 'node', PI_ENTRY])
   expect(spawn?.env).toEqual({
     RELAY_POLICY: readOnly ? 'deny' : 'ask',
-    RELAY_INBOX: `${DATA}/inbox/pi-a1.jsonl`,
     RELAY_STEER: 'steering',
+    RELAY_DIALOGS: 'pi-ui-',
+    RELAY_LOGIN: 'pi auth login <provider>',
     RELAY_FILES: `${DATA}/files/pi-a1`,
     PI_SKIP_VERSION_CHECK: '1',
+    ...(choice.peer ? { RELAY_PEER: '1' } : {}),
+    ...(choice.peer || choice.tools ? { PI_ACP_PI_COMMAND: `${root}/relay/pi-tools.sh` } : {}),
     ...(choice.session ? { RELAY_SESSION: choice.session } : {}),
     ...(choice.model ? { RELAY_MODEL: choice.model } : {}),
     ...(choice.thinking ? { RELAY_CONFIG: JSON.stringify({ thought_level: choice.thinking }) } : {}),
     ...(choice.tools
       ? {
-          PI_ACP_PI_COMMAND: `${root}/relay/pi-tools.sh`,
           VIA_PI_TOOLS: choice.tools,
           ...(readOnly ? { VIA_PI_NA: '1' } : {}),
         }
@@ -103,11 +114,23 @@ export function expectPiSpawn(spawn: Spawn | undefined, root: string, choice: Pi
 
 export const ENV = { TMPDIR: '/tmp', HOME: '/home/u' }
 
-export function bottom(on: TestOn, writes?: Write[] | 'reject', env: Record<string, string> = ENV, version = NODE.stdout) {
+export type Writes = Write[] | 'reject' | ((write: Write) => Promise<void>)
+
+export function bottom(
+  on: TestOn,
+  writes?: Writes,
+  env: Record<string, string> = ENV,
+  version = NODE.stdout,
+  effort?: AgentInfo['effort'],
+  agents: () => readonly AgentInfo[] = () => [
+    agentInfo({ id: 'a1', description: 'x', type: 'via:pi', ...(effort === undefined ? {} : { effort }) }),
+  ],
+) {
   mock.env(on, env)
-  on('agent.list', () => ({ value: [AGENT] }))
+  on('agent.list', () => ({ value: [...agents()] }))
   on('fs.write', (_, e) => {
     if (writes === 'reject') throw new Error('EROFS')
+    if (typeof writes === 'function') return writes({ path: e.path, text: e.text }).then(() => ({ value: undefined }))
     writes?.push({ path: e.path, text: e.text })
     return { value: undefined }
   })
@@ -128,10 +151,10 @@ export function node(on: TestOn, version = NODE.stdout, data: string | null = DA
 }
 
 export const DATA = '/home/u/.claude/plugins/data/via-inline'
-export const PI_PIN = '0.0.36'
-export const PI_INSTALL = `${DATA}/acp/pi-acp-${PI_PIN}`
-export const PI_ENTRY = `${PI_INSTALL}/node_modules/pi-acp/dist/index.js`
-export const PI_MARK = `${PI_INSTALL}/installed`
+const PI_PIN = '0.0.36'
+const PI_INSTALL = `${DATA}/acp/pi-acp-${PI_PIN}`
+const PI_ENTRY = `${PI_INSTALL}/node_modules/pi-acp/dist/index.js`
+const PI_MARK = `${PI_INSTALL}/installed`
 export function pluginData(on: TestOn, data: string | null = DATA) {
   on('process.hookEnv', () => {
     if (data === null) throw new Error('no plugin data folder')
@@ -139,8 +162,8 @@ export function pluginData(on: TestOn, data: string | null = DATA) {
   })
 }
 
-export const PINNED = JSON.stringify({ packages: { 'node_modules/@agentclientprotocol/codex-acp': { version: '9.4.2' } } })
-export const PI_PINNED = JSON.stringify({ packages: { 'node_modules/pi-acp': { version: PI_PIN } } })
+const PINNED = JSON.stringify({ packages: { 'node_modules/@agentclientprotocol/codex-acp': { version: '9.4.2' } } })
+const PI_PINNED = JSON.stringify({ packages: { 'node_modules/pi-acp': { version: PI_PIN } } })
 export function pinned(on: TestOn) {
   on('fs.read', (_, e, next) =>
     e.path.endsWith('/relay/codex-acp/package-lock.json')
@@ -159,11 +182,12 @@ export function arrange(
   rows: SessionMessage[] = [],
   writes?: Write[] | 'reject',
   version = NODE.stdout,
+  effort?: AgentInfo['effort'],
 ) {
-  const store = bottom(on, writes, ENV, version)
+  const store = bottom(on, writes, ENV, version, effort)
   on('session.messages', () => ({ value: rows }))
-  on('process.spawn', async function* (_, e) {
-    spawns.push({ argv: [...e.argv], input: e.input, env: e.env })
+  child(on, async function* (_, e) {
+    spawns.push(e)
     yield* pieces
     return { value: { code, signal: null } }
   })
@@ -183,35 +207,58 @@ const HALF = [
   chunk('half an answer'),
 ]
 
-export function hang(on: TestOn, spawns: Spawn[], writes?: Write[], env: Record<string, string> = ENV, events: unknown[] = HALF) {
+export function hang(
+  on: TestOn,
+  spawns: Spawn[],
+  writes?: Writes,
+  env: Record<string, string> = ENV,
+  events: unknown[] = HALF,
+  options: ChildOptions = {},
+) {
   const store = bottom(on, writes, env)
   on('session.messages', () => ({ value: [] }))
-  on('process.spawn', async function* (_, e, next) {
-    spawns.push({ argv: [...e.argv], input: e.input, env: e.env })
-    yield { stream: 'stdout' as const, text: `${events.map((event) => JSON.stringify(event)).join('\n')}\n` }
-    await new Promise<void>((resolve) => {
-      if (next.signal.aborted) resolve()
-      else next.signal.addEventListener('abort', () => resolve(), { once: true })
-    })
-    return { value: { code: 0, signal: null } }
-  })
+  child(
+    on,
+    async function* (_, e, next) {
+      spawns.push(e)
+      yield { stream: 'stdout' as const, text: `${events.map((event) => JSON.stringify(event)).join('\n')}\n` }
+      await new Promise<void>((resolve) => {
+        if (next.signal.aborted) resolve()
+        else next.signal.addEventListener('abort', () => resolve(), { once: true })
+      })
+      return { value: { code: 0, signal: null } }
+    },
+    options,
+  )
   return store
 }
 
-export function hold(on: TestOn, spawns: Spawn[], writes: Write[], before: unknown[], after: unknown[], env: Record<string, string> = ENV) {
+export function hold(
+  on: TestOn,
+  spawns: Spawn[],
+  writes: Write[],
+  before: unknown[],
+  after: unknown[],
+  env: Record<string, string> = ENV,
+  options: ChildOptions = {},
+) {
   bottom(on, writes, env)
   on('session.messages', () => ({ value: [] }))
   let release!: () => void
   const released = new Promise<void>((resolve) => {
     release = resolve
   })
-  on('process.spawn', async function* (_, e) {
-    spawns.push({ argv: [...e.argv], input: e.input, env: e.env })
-    yield { stream: 'stdout' as const, text: `${before.map((event) => JSON.stringify(event)).join('\n')}\n` }
-    await released
-    yield { stream: 'stdout' as const, text: `${after.map((event) => JSON.stringify(event)).join('\n')}\n` }
-    return { value: { code: 0, signal: null } }
-  })
+  child(
+    on,
+    async function* (_, e) {
+      spawns.push(e)
+      yield { stream: 'stdout' as const, text: `${before.map((event) => JSON.stringify(event)).join('\n')}\n` }
+      await released
+      yield { stream: 'stdout' as const, text: `${after.map((event) => JSON.stringify(event)).join('\n')}\n` }
+      return { value: { code: 0, signal: null } }
+    },
+    options,
+  )
   return { release }
 }
 
@@ -221,13 +268,17 @@ export function testWorld(given: Partial<World> = {}): World {
     defaultModel: '',
     latest: new Set(),
     timeoutMinutes: 30,
+    peerMessages: false,
+    raiseContextWindow: false,
     turns: new Map(),
-    seeds: new Map(),
-    starting: new Set(),
+    starting: [],
     records: new Map(),
     installs: new Map(),
+    remotes: new Map(),
     others: new Set(),
+    started: new Map(),
     inboxes: new Map(),
+    waking: new Map(),
     channels: new Map(),
     nested: new Map(),
     parents: new Map(),
@@ -236,6 +287,8 @@ export function testWorld(given: Partial<World> = {}): World {
     jobs: new Map(),
     calls: new Map(),
     handed: new Map(),
+    peers: new Map(),
+    stdins: new Map(),
     asking: new Map(),
     asked: 0,
     interactive: true,
@@ -244,27 +297,16 @@ export function testWorld(given: Partial<World> = {}): World {
   }
 }
 
-export function agentStore(
-  on: TestOn,
-  records: Record<string, Partial<AgentRecord> & { harness: string }> = {},
-  beforeWrite?: (key: string) => Promise<void>,
-) {
-  const held = new Map<string, unknown>(
-    Object.entries(records).map(([id, record]) => [`agent:${id}`, { handback: false, mode: 'default', ...record }]),
-  )
+export function agentStore(on: TestOn, records: Record<string, Partial<AgentRecord> & { harness: string }> = {}) {
+  const held = new Versioned()
+  for (const [id, record] of Object.entries(records)) held.set(`agent:${id}`, { handback: false, mode: 'default', ...record })
   const ours = (key: string) => key.startsWith('agent')
-  on('store.get', (_, e, next) => (ours(e.key) ? { value: held.get(e.key) } : next(e)))
-  on('store.set', async (_, e, next) => {
-    if (!ours(e.key)) return next(e)
-    await beforeWrite?.(e.key)
-    held.set(e.key, e.value)
-    return { value: undefined }
-  })
-  on('store.delete', (_, e, next) => {
-    if (!ours(e.key)) return next(e)
-    held.delete(e.key)
-    return { value: undefined }
-  })
+  on('store.get', (_, e, next) =>
+    ours(e.key) ? { value: held.get(e.key), ...(e.isVersioned ? { version: held.version(e.key) } : {}) } : next(e),
+  )
+  on('store.set', (_, e, next) => (ours(e.key) ? { value: held.write(e.key, e.value, e.ifVersion) } : next(e)))
+  on('store.delete', (_, e, next) => (ours(e.key) ? { value: held.remove(e.key, e.ifVersion) } : next(e)))
+  on('store.keys', () => ({ value: [...held.keys()] }))
   return {
     record: (id: string) => held.get(`agent:${id}`) as AgentRecord | undefined,
     seed: (id: string, record: Partial<AgentRecord>) => {

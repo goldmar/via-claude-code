@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
 import { SessionUpdate } from '@agentclientprotocol/sdk/experimental/v2/unstable'
+import { codexAcp, codexBox, otherModel, skip } from './support/codex-box.mts'
 import {
   execCommandResponse,
   type FakeModel,
@@ -19,13 +19,11 @@ import {
   answer,
   created,
   get,
-  installed,
   notifications,
   outline,
+  type Printed,
   relayEvent,
   runRelay,
-  sandbox,
-  send,
   sessionOf,
   sleeping,
   spoken,
@@ -35,21 +33,6 @@ import {
   updates,
 } from './support/relay-run.mts'
 
-const lock = JSON.parse(readFileSync(new URL('../codex-acp/package-lock.json', import.meta.url), 'utf8')) as {
-  packages: Record<string, { version?: string }>
-}
-const pinned = lock.packages['node_modules/@agentclientprotocol/codex-acp']?.version
-const local = join(homedir(), `.claude/plugins/data/via-inline/acp/codex-acp-${pinned}`)
-const codexAcp = process.env.CODEX_ACP ?? join(local, 'node_modules/@agentclientprotocol/codex-acp/dist/index.js')
-const unset = process.env.CODEX_ACP === undefined && !existsSync(join(local, 'installed'))
-const skip = !installed('codex')
-  ? 'codex is not on PATH'
-  : unset
-    ? `set CODEX_ACP, or let a --plugin-dir via run install codex-acp ${pinned} (no finished install at ${local})`
-    : !existsSync(codexAcp)
-      ? `codex-acp is not at ${codexAcp}`
-      : false
-
 let fake: FakeModel
 beforeEach(async () => {
   fake = await startFakeModel()
@@ -58,28 +41,7 @@ afterEach(async () => {
   await fake.close()
 })
 
-const box = (features: string[] = []) => {
-  const b = sandbox()
-  const codexHome = join(b.root, 'codex-home')
-  mkdirSync(codexHome)
-  writeFileSync(
-    join(codexHome, 'config.toml'),
-    [
-      'model = "gpt-5.5"',
-      'model_provider = "fake"',
-      'web_search = "disabled"',
-      '[model_providers.fake]',
-      'name = "fake"',
-      `base_url = "${fake.baseUrl}"`,
-      'wire_api = "responses"',
-      '[features]',
-      'plugins = false',
-      ...features,
-      '',
-    ].join('\n'),
-  )
-  return { ...b, env: { HOME: b.home, CODEX_HOME: codexHome, CODEX_PATH: 'codex', RELAY_TITLE: 'Relay test', RELAY_ACP: '2' } }
-}
+const box = (features: string[] = []) => codexBox(fake.baseUrl, features)
 type Box = ReturnType<typeof box>
 
 const codex = (b: Box, prompt: string, env: Record<string, string> = {}) =>
@@ -107,7 +69,8 @@ test('a scripted shell command arrives as a tool call with its output, and Codex
   const [call] = toolCalls(run.events)
   assert.equal(call?.toolCallId, 'call_shell')
   assert.equal(call?.kind, 'execute')
-  assert.equal(get(call, 'rawInput', 'command'), 'echo shell-ok')
+  assert.equal(call?.title, 'echo shell-ok')
+  assert.match(String(get(call, 'rawInput', 'command')), / -l?c 'echo shell-ok'$/)
   assert.deepEqual(
     readByClaude(run.events).filter((norm) => norm.k === 'called'),
     [{ k: 'called', id: 'call_shell', output: 'shell-ok', failed: false }],
@@ -134,6 +97,21 @@ test('a follow-up resumes the session, and Codex sends the model the earlier tur
   assert.match(said(1, 'user').join(), /What did you reply\?/)
 })
 
+test('a resumed session reopens on the model it was saved with, so Codex warns of no switch', { skip }, async () => {
+  const b = box()
+  const chosen = otherModel(b.env)
+  const switched = (events: Printed[]) =>
+    updates(events).flatMap((u) => (u.sessionUpdate === 'notice' && /recorded with model/.test(String(u.title)) ? [u.title] : []))
+  fake.enqueue(textResponse('PONG'), textResponse('AGAIN'))
+  const first = await codex(b, 'Reply with only the word PONG.', { RELAY_MODEL: chosen })
+  assert.equal(first.status, 0, first.stderr)
+  const again = await codex(b, 'Again.', { RELAY_MODEL: chosen, RELAY_SESSION: sessionOf(first.events) })
+  assert.equal(again.status, 0, again.stderr)
+  assert.deepEqual(switched(again.events), [])
+  assert.equal(relayEvent(again.events, 'model')?.name, chosen)
+  assert.equal(answer(again.events), 'AGAIN')
+})
+
 test('an interrupt cancels the turn and runs its text next, in the same session', { skip }, async () => {
   const b = box()
   fake.enqueue(hang(), textResponse('REDIRECTED'))
@@ -141,10 +119,10 @@ test('an interrupt cancels the turn and runs its text next, in the same session'
     agent: ['node', codexAcp],
     prompt: 'Think for a long time.',
     cwd: b.work,
-    env: { ...b.env, RELAY_INBOX: b.inbox },
+    env: { ...b.env, RELAY_STEER: 'prompt' },
   })
   await fake.requested(1, run.exited)
-  send(b.inbox, { interrupt: 'Stop. Reply with only the word REDIRECTED.' })
+  run.send({ interrupt: 'Stop. Reply with only the word REDIRECTED.' })
   assert.equal(await run.exited, 0, run.stderr)
   assert.deepEqual(outline(run.events), [
     'session',
@@ -176,7 +154,7 @@ test("Codex's own question reaches the relay as a form, and the person's choice 
   }
   fake.enqueue(functionCallResponse('call_q', 'request_user_input', { questions: [question] }))
   fake.enqueue(textResponse('DONE'))
-  const run = startRelay({ agent: ['node', codexAcp], prompt: 'go', cwd: b.work, env: { ...b.env, RELAY_INBOX: b.inbox } })
+  const run = startRelay({ agent: ['node', codexAcp], prompt: 'go', cwd: b.work, env: { ...b.env, RELAY_STEER: 'prompt' } })
   await run.until((line) => relayEvent([line], 'question') !== undefined)
   const asked = relayEvent(run.events, 'question')
   assert.equal(asked?.mode, 'form')
@@ -186,7 +164,7 @@ test("Codex's own question reaches the relay as a form, and the person's choice 
     choices.slice(0, 2).map((c) => get(c, 'const')),
     ['staging', 'production'],
   )
-  send(b.inbox, { question: asked?.id, answer: { action: 'accept', content: { target: 'production' } } })
+  run.send({ question: asked?.id, answer: { action: 'accept', content: { target: 'production' } } })
   assert.equal(await run.exited, 0, run.stderr)
   const output = (fake.requests[1]?.input ?? []).find((i) => i.type === 'function_call_output' && i.call_id === 'call_q')
   assert.deepEqual(JSON.parse(String(get(output, 'output'))), { answers: { target: { answers: ['production'] } } })
@@ -267,8 +245,8 @@ async function sleepingRun(b: Box, seconds: number, env: Record<string, string>)
 
 test('a shell command an interrupt leaves running ends with the run, leaving no process behind', { skip }, async () => {
   const b = box()
-  const { run, pid } = await sleepingRun(b, 41.7, { RELAY_INBOX: b.inbox })
-  send(b.inbox, { interrupt: 'Stop. Reply with only the word REDIRECTED.' })
+  const { run, pid } = await sleepingRun(b, 41.7, { RELAY_STEER: 'prompt' })
+  run.send({ interrupt: 'Stop. Reply with only the word REDIRECTED.' })
   await run.until((line) => get(line, 'relay') === 'interrupted')
   assert.equal(alive(pid), false)
   assert.equal(await run.exited, 0, run.stderr)

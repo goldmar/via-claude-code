@@ -1,16 +1,13 @@
 import { cap } from '../../harness/core/events'
+import type { Ended, Item, Job, Mark, Steps } from './jobs'
 import { advance, oweAt } from './reading'
-import type { StepChunk, StepResult } from './step'
-import type { Job, Mark, Steps } from './steps'
+import type { StepResult } from './step'
 
-export type Item = StepChunk | Mark
-
-export type Life = { k: 'running' } | Ended
-type Ended = { k: 'ended'; how: 'finished' | 'stopped' | 'failed'; result: StepResult }
 type End = { how: 'finished'; result: StepResult } | { how: 'stopped' } | { how: 'failed'; why: string }
 export type Pulled = 'read' | 'waited' | { readonly failed: string }
+export type Clock = number | { readonly failed: string }
 
-export function ended(turnId: string): StepResult {
+function ended(turnId: string): StepResult {
   return { turnId, index: 0, answer: '', toolUses: [], stopReason: 'end_turn', usage: null }
 }
 
@@ -107,11 +104,6 @@ export function oweAfterRead(job: Job, mark: Mark): void {
   job.reading = oweAt(job.reading, mark, job.log.length)
 }
 
-export async function unreadable(job: Job, wait: () => Promise<void>): Promise<string | undefined> {
-  const got = await pulled(job, wait)
-  return typeof got === 'object' && !over(job) ? fail(job, got.failed) : undefined
-}
-
 export type Turn = { turnId: string; index: number; agentId?: string }
 
 export function drained(world: Steps, job: Job, event: Turn): StepResult {
@@ -121,3 +113,9 @@ export function drained(world: Steps, job: Job, event: Turn): StepResult {
   }
   return { ...(job.life.k === 'ended' ? job.life.result : ended(event.turnId)), turnId: event.turnId, index: event.index }
 }
+
+export const clockOf = (now: () => Promise<number>) => (): Promise<Clock> =>
+  Promise.resolve()
+    .then(now)
+    .then((at): Clock => (Number.isFinite(at) ? at : { failed: `its clock could not be read: it gave ${String(at)}` }))
+    .catch((error: unknown) => ({ failed: `its clock could not be read: ${reason(error)}` }))

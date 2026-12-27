@@ -1,7 +1,7 @@
 {
   "name": "via",
-  "version": "0.12.0",
-  "description": "Claude Code leads; Codex, Gemini (Antigravity), OpenCode, Muse and pi do the work as native subagents on your own login, saving Claude's tokens and context.",
+  "version": "0.16.0",
+  "description": "Claude Code leads; Codex, Gemini (Antigravity), OpenCode, MiniMax Code, Muse, pi and oh-my-pi do the work as native subagents on your own login, each on the model and effort you pick.",
   "keywords": [
     "codex",
     "openai",
@@ -14,6 +14,10 @@
     "muse",
     "meta",
     "pi",
+    "omp",
+    "oh-my-pi",
+    "mcode",
+    "minimax",
     "subagent",
     "multi-agent",
     "delegate",
@@ -27,7 +31,7 @@
   },
   "license": "MIT",
   "engines": {
-    "claude-code": ">=2.1.323"
+    "claude-code": ">=2.1.355"
   },
   "types": "./types/index.d.ts",
   "network": {
@@ -57,6 +61,18 @@
         "latest"
       ],
       "default": "pinned"
+    },
+    "peerMessages": {
+      "type": "boolean",
+      "title": "Let harnesses message other agents",
+      "description": "Off (default): a harness has no way to message anyone. On: each harness that can take an MCP server (and pi, through a pi extension) gets a message tool and an agents tool that lists who it can reach; its message goes out as the via agent's own SendMessage, to the lead (main), a teammate, another agent or another Claude Code session.",
+      "default": false
+    },
+    "raiseContextWindow": {
+      "type": "boolean",
+      "title": "Raise the context window for harness models",
+      "description": "Off (default): Claude Code sizes a harness model as it sizes any model it doesn't know, 1M tokens (200k with CLAUDE_CODE_DISABLE_1M_CONTEXT=1), and stops a via agent there. On: while the main model is a Claude model, via raises CLAUDE_CODE_MAX_CONTEXT_TOKENS for the session, which also resizes every other unknown model in it.",
+      "default": false
     }
   },
   "mcpServers": {

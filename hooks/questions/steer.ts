@@ -1,53 +1,39 @@
 import type { EngineInterface, MatchedHook, Timer } from 'claude-code'
-import type { Ask, Question } from '../harness/adapter'
+import { recordOf } from '../agents/record'
+import type { Ask } from '../harness/adapter'
 import type { InboxLine } from '../harness/core/wire-relay'
-import { dropHanded, jobRunning, owe, questionClosed, type Send } from '../run/core/steps'
+import { dropHanded } from '../run/core/steps'
+import { pipe, sendLine } from '../run/pipe'
 import { dataDir } from '../shared/data'
 import { isRecord } from '../shared/json'
 import type { World } from '../world'
-import { type Asked, handoffText, planOf, readReply, type Shown, wholeQuestions } from './core/questions'
-import { permissionOf, permissionText } from './permission'
-import { CANCEL, fromPerson, type Hand, type Outcome, type Reply, replyOf, saidOf } from './person'
-
-export type Inbox = { name: string; path: string; files: string; lines: string[]; interrupt?: string }
+import { readReply } from './core/answers'
+import { fromAgent } from './core/from-agent'
+import { permissionOf, permissionText } from './core/permission'
+import { CANCEL, type Reply, saidOf } from './person'
+import type { Asking, Handed, Inbox } from './state'
 
 const INTERRUPT = /^interrupt:[ \t]*/i
 
-export const steerDelivered = (name: string) => `Delivered to the running ${name} agent; ${name} reads it at its next step.`
-export const interruptDelivered = (name: string) =>
-  `Interrupting the running ${name} agent: it stops its current step, then takes this message.`
+const steerDelivered = (name: string) => `Delivered to the running ${name} agent; ${name} reads it at its next step.`
+const interruptDelivered = (name: string) => `Interrupting the running ${name} agent: it stops its current step, then takes this message.`
+export const notDelivered = (name: string) => `Not delivered: the running ${name} agent had already finished. Send it again as a follow-up.`
 
 export async function openInbox(
-  $: Pick<EngineInterface, 'process' | 'fs'>,
+  $: Pick<EngineInterface, 'process'>,
   name: string,
   agentId: string,
   inboxes: Map<string, Inbox>,
 ): Promise<Inbox | undefined> {
   const data = await dataDir($)
   if (!data) return undefined
-  const inbox: Inbox = {
-    name,
-    path: `${data}/inbox/${name}-${agentId}.jsonl`,
-    files: `${data}/files/${name}-${agentId}`,
-    lines: [],
-  }
-  const opened = await $.fs.write(inbox.path, '').then(
-    () => true,
-    () => false,
-  )
-  if (!opened) return undefined
+  const inbox: Inbox = { name, files: `${data}/files/${name}-${agentId}`, lines: [], pipe: pipe() }
   inboxes.set(agentId, inbox)
   return inbox
 }
 
-export async function closeInbox(
-  $: Pick<EngineInterface, 'fs'>,
-  inbox: Inbox,
-  agentId: string,
-  inboxes: Map<string, Inbox>,
-): Promise<void> {
-  inboxes.delete(agentId)
-  await $.fs.write(inbox.path, '').catch(() => {})
+export function closeInbox(agentId: string, inbox: Inbox, inboxes: Map<string, Inbox>): void {
+  if (inboxes.get(agentId) === inbox) inboxes.delete(agentId)
 }
 
 export function undeliveredSteers(inbox: Inbox | undefined, steered: number): string[] {
@@ -65,11 +51,35 @@ export function undeliveredNotice(inbox: Inbox | undefined, steered: number, nam
 
 type SendHook = MatchedHook<'tool.call', { tool: 'SendMessage' }>
 
+async function refusedNested(world: World, $: Parameters<typeof recordOf>[1], agentId: string | undefined): Promise<string | undefined> {
+  if (agentId === undefined || world.inboxes.has(agentId)) return undefined
+  const record = await recordOf(world, $, agentId)
+  return record?.nested ? takesNoMessages(world, agentId, record.harness) : undefined
+}
+
+export function takesNoMessages(world: World, agentId: string, harness: string): string {
+  const parent = world.nested.get(agentId)?.split('/')[0]
+  const to = parent === undefined ? 'the agent that started it' : `${parent}, the agent that started it`
+  return `${agentId} is ${harness}'s own subagent, which takes messages only from ${harness}. Send this to ${to}.`
+}
+
 async function recipient(world: World, $: Pick<EngineInterface, 'agent'>, to: string | undefined, message: string | undefined) {
   if (to === undefined || message === undefined) return undefined
   if (world.inboxes.has(to)) return to
-  const named = (await $.agent.list()).find((a) => a.name === to)
-  return named !== undefined && world.inboxes.has(named.id) ? named.id : undefined
+  return (await $.agent.list()).find((a) => a.name === to)?.id ?? to
+}
+
+function tagDecision(world: World, agentId: string, handed: Handed | undefined, message: string): string | true | undefined {
+  const tagged = /^q(\d+): /.exec(message)
+  const number = tagged === null ? 0 : Number(tagged[1])
+  const issued = number >= 1 && number <= (world.tagCounts?.get(agentId) ?? 0)
+  const title = handed?.handed[0]?.title ?? ''
+  const openQuestion =
+    handed === undefined ? '' : `; the open question is ${handed.tag}: "${title}". Answer it with SendMessage starting "${handed.tag}: "`
+  if (issued && !(world.handed.get(agentId) ?? []).some((entry) => entry.tag === `q${number}`))
+    return `Not passed on: q${number} is no longer open${openQuestion}.`
+  if (handed !== undefined && issued) return `q${number}` === handed.tag || `Not passed on: q${number} isn't asked yet${openQuestion}.`
+  if (handed?.sent) return `Not passed on: start the answer with "${handed.tag}: " for the open question "${title}".`
 }
 
 export async function sendMessage(world: World, $: Parameters<SendHook>[0], event: Parameters<SendHook>[1], next: Parameters<SendHook>[2]) {
@@ -77,24 +87,51 @@ export async function sendMessage(world: World, $: Parameters<SendHook>[0], even
   const message = typeof event.message === 'string' ? event.message : undefined
   const agentId = await recipient(world, $, to, message)
   const inbox = agentId === undefined ? undefined : world.inboxes.get(agentId)
+  const refused = await refusedNested(world, $, agentId)
+  if (refused !== undefined) return { result: { success: false, message: refused } }
   if (agentId === undefined || inbox === undefined || message === undefined || event.notify_when_idle) return next(event)
-  const handed = world.handed.get(agentId)?.[0]
-  if (handed !== undefined && handed.inbox !== inbox) world.handed.delete(agentId)
-  else if (handed?.sent && event.agentId === undefined && !INTERRUPT.test(message))
-    return answerHanded($, { w: world, agentId, h: handed, message })
-  const interrupted = await steer($, inbox, message)
-  return { result: { success: true, message: interrupted ? interruptDelivered(inbox.name) : steerDelivered(inbox.name) } }
+  return passOn(world, $, event.agentId, { agentId, inbox, message })
 }
 
-export async function steer($: Pick<EngineInterface, 'fs'>, inbox: Inbox, message: string): Promise<boolean> {
-  const asked = INTERRUPT.test(message) ? message.replace(INTERRUPT, '') : undefined
-  const line: InboxLine = asked === undefined ? message : { interrupt: asked }
-  const lines = [...inbox.lines, JSON.stringify(line)]
-  inbox.lines = lines
-  await $.fs.write(inbox.path, lines.map((line) => `${line}\n`).join(''))
-  if (asked === undefined) return false
+type Passed = { agentId: string; inbox: Inbox; message: string }
+
+async function passOn(world: World, $: Parameters<SendHook>[0], sender: string | undefined, { agentId, inbox, message }: Passed) {
+  const stored = world.handed.get(agentId)?.[0]
+  if (stored !== undefined && stored.inbox !== inbox) world.handed.delete(agentId)
+  const handed = world.handed.get(agentId)?.[0]
+  if (sender === undefined && !INTERRUPT.test(message)) {
+    const decision = tagDecision(world, agentId, handed, message)
+    if (typeof decision === 'string') return { result: { success: false, message: decision } }
+    if (decision === true && handed !== undefined) return answerHanded($, { w: world, agentId, h: handed, message })
+  }
+  const framed = sender === undefined ? undefined : (text: string) => fromAgent(sender, text, world.peerMessages)
+  return { result: steerReply(inbox.name, await steer($, inbox, message, framed)) }
+}
+
+function steerReply(name: string, steered: Steered): { success: boolean; message: string } {
+  if (steered === 'undelivered') return { success: false, message: notDelivered(name) }
+  return { success: true, message: steered === 'interrupted' ? interruptDelivered(name) : steerDelivered(name) }
+}
+
+type Steered = 'steered' | 'interrupted' | 'undelivered'
+
+export async function steer(
+  $: Pick<EngineInterface, 'process'>,
+  inbox: Inbox,
+  message: string,
+  framed: (text: string) => string = (text) => text,
+): Promise<Steered> {
+  const asked = INTERRUPT.test(message) ? framed(message.replace(INTERRUPT, '')) : undefined
+  const line = JSON.stringify((asked === undefined ? framed(message) : { interrupt: asked }) satisfies InboxLine)
+  inbox.lines = [...inbox.lines, line]
+  const sent = await sendLine($, inbox.pipe, line).then(
+    () => true,
+    () => false,
+  )
+  if (!sent) return 'undelivered'
+  if (asked === undefined) return 'steered'
   inbox.interrupt = inbox.interrupt === undefined ? asked : `${inbox.interrupt}\n\n${asked}`
-  return true
+  return 'interrupted'
 }
 
 export function typed(content: readonly unknown[]): string {
@@ -114,11 +151,10 @@ export function typed(content: readonly unknown[]): string {
 
 type Asker = { inboxes: Map<string, Inbox>; agentId: string; inbox: Inbox | undefined; ask: Ask; harness: string }
 
-export async function answerAsk($: Pick<EngineInterface, 'ui' | 'fs'>, asker: Asker): Promise<void> {
+export async function answerAsk($: Pick<EngineInterface, 'ui' | 'process'>, asker: Asker): Promise<void> {
   const { inboxes, agentId, inbox, harness } = asker
   if (inbox === undefined) return
-  const { dialog: _dialog, message: _message, ...plain } = asker.ask
-  const ask = harness === 'pi' ? asker.ask : plain
+  const { ask } = asker
   const { choices, denyId, typed } = permissionOf(ask)
   const question = permissionText(ask, harness)
   void $.ui.notify(`${harness} needs your answer`).catch(() => {})
@@ -130,32 +166,12 @@ export async function answerAsk($: Pick<EngineInterface, 'ui' | 'fs'>, asker: As
 
 type Answered = { inboxes: Map<string, Inbox>; agentId: string; inbox: Inbox; line: InboxLine }
 
-async function answered($: Pick<EngineInterface, 'fs'>, answer: Answered) {
+export async function answered($: Pick<EngineInterface, 'process'>, answer: Answered) {
   const { inboxes, agentId, inbox, line } = answer
   if (inboxes.get(agentId) !== inbox) return
-  inbox.lines = [...inbox.lines, JSON.stringify(line)]
-  await $.fs.write(inbox.path, inbox.lines.map((l) => `${l}\n`).join('')).catch(() => {})
-}
-
-const CLOSED = 'No longer needed: the harness moved on before you answered.'
-
-export type Pending = {
-  id: number
-  questions: Shown[]
-  stop: AbortSignal
-  taken?: true
-  result?: { answers: Readonly<Record<string, unknown>> } | { away: number }
-  done: Promise<void>
-}
-export type Asking = { asking: Map<number, Pending>; asked: number; interactive: boolean; background: Set<string> }
-export type Handed = {
-  id: string
-  inbox: Inbox
-  harness: string
-  handed: Asked[]
-  content: Record<string, unknown>
-  send: Send
-  sent?: true
+  const text = JSON.stringify(line)
+  inbox.lines = [...inbox.lines, text]
+  await sendLine($, inbox.pipe, text).catch(() => {})
 }
 
 const AWAY: Readonly<Record<string, number>> = { '60s': 60_000, '5m': 300_000, '10m': 600_000 }
@@ -211,87 +227,12 @@ export function awayWait(world: Asking, id: number, ms: number, after: (ms: numb
   })
 }
 
-const isQuestion = (q: unknown): q is Question =>
-  isRecord(q) && typeof q.id === 'string' && typeof q.message === 'string' && (q.mode === 'form' || q.mode === 'url')
-
-type Ref = NonNullable<ReturnType<World['calls']['get']>>
-type Answering = Pick<World, 'calls' | 'inboxes' | 'jobs' | 'handed' | 'records'> & Asking
-type Form = (question: Question) => Promise<{ result?: unknown } | { deny: string }>
-
-function callOf(world: Answering, toolUseId: string) {
-  const ref = world.calls.get(toolUseId)
-  world.calls.delete(toolUseId)
-  const inbox = ref === undefined ? undefined : world.inboxes.get(ref.agentId)
-  const harness = (ref && world.records.get(ref.agentId)?.harness) || inbox?.name || 'harness'
-  const offer = ref !== undefined && inbox !== undefined && world.background.has(ref.agentId) && world.jobs.has(ref.agentId)
-  return { ref, inbox, harness, offer }
-}
-
-const viaForm = (question: unknown, form: Form): Promise<Outcome> =>
-  isQuestion(question)
-    ? form(wholeQuestions(question)).then(
-        (done) => ({ reply: 'deny' in done ? CANCEL : replyOf(done.result) }),
-        () => ({ reply: CANCEL }),
-      )
-    : Promise.resolve({ reply: CANCEL })
-
-async function agentName($: Pick<EngineInterface, 'agent'>, agentId: string) {
-  return (
-    (await $.agent.list().then(
-      (agents) => agents.find((a) => a.id === agentId)?.name,
-      () => undefined,
-    )) || agentId
-  )
-}
-
-type Handing = { w: Answering; ref: Ref; inbox: Inbox; harness: string; hand: Hand }
-
-async function handToMain($: Pick<EngineInterface, 'fs' | 'agent'>, handing: Handing): Promise<{ result: string }> {
-  const { w, ref, inbox, harness, hand } = handing
-  const job = w.jobs.get(ref.agentId)
-  const to = await agentName($, ref.agentId)
-  if (job === undefined || w.jobs.get(ref.agentId) !== job || !jobRunning(job)) {
-    await answered($, { inboxes: w.inboxes, agentId: ref.agentId, inbox, line: { question: ref.id, answer: CANCEL } })
-    return { result: saidOf(CANCEL) }
-  }
-  const send: Send = {
-    kind: 'send',
-    to: 'main',
-    summary: `${harness} asks you a question`,
-    message: handoffText({ harness, to, why: hand.why, handed: hand.handed }),
-    question: ref.id,
-  }
-  const line = w.handed.get(ref.agentId) ?? []
-  line.push({ id: ref.id, inbox, harness, handed: hand.handed, content: hand.content, send })
-  w.handed.set(ref.agentId, line)
-  if (line.length === 1) owe(job, send)
-  return { result: `Handed to the main agent${line.length === 1 ? '' : ', after the question it was already asked'}: ${hand.why}.` }
-}
-
-type Questioned = { w: Answering; toolUseId: string; question: unknown; form: Form }
-
-export async function answerQuestion($: Pick<EngineInterface, 'fs' | 'ui' | 'agent'>, questioned: Questioned): Promise<{ result: string }> {
-  const { w, toolUseId, question, form } = questioned
-  const { ref, inbox, harness, offer } = callOf(w, toolUseId)
-  const plan = isQuestion(question) ? planOf(question, harness, offer) : undefined
-  const settled = new AbortController()
-  const closed = ref === undefined ? new Promise<never>(() => {}) : questionClosed(w, ref, settled.signal)
-  const asked = plan !== undefined ? fromPerson($, w, plan, settled.signal) : viaForm(question, form)
-  const done = await Promise.race([asked, closed.then((yes) => (yes ? ('closed' as const) : new Promise<never>(() => {})))])
-  settled.abort()
-  if (done === 'closed') return { result: CLOSED }
-  if ('hand' in done && ref !== undefined && inbox !== undefined) return handToMain($, { w, ref, inbox, harness, hand: done.hand })
-  const reply = 'reply' in done ? done.reply : CANCEL
-  if (ref !== undefined && inbox !== undefined)
-    await answered($, { inboxes: w.inboxes, agentId: ref.agentId, inbox, line: { question: ref.id, answer: reply } })
-  return { result: saidOf(reply) }
-}
-
 type Handback = { w: Pick<World, 'inboxes' | 'handed' | 'jobs'>; agentId: string; h: Handed; message: string }
 
-async function answerHanded($: Pick<EngineInterface, 'fs'>, handback: Handback) {
+async function answerHanded($: Pick<EngineInterface, 'process'>, handback: Handback) {
   const { w, agentId, h, message } = handback
-  const read = readReply(h.handed, message)
+  const tagged = /^q(\d+): /.exec(message)
+  const read = readReply(h.handed, tagged === null ? message : message.slice(tagged[0].length))
   if (read.errors.length > 0)
     return {
       result: { success: false, message: `Not passed on: ${read.errors.join(' ')} The question is still open; send the answer again.` },
@@ -300,4 +241,16 @@ async function answerHanded($: Pick<EngineInterface, 'fs'>, handback: Handback) 
   dropHanded(w, w.jobs.get(agentId), agentId, h.id)
   await answered($, { inboxes: w.inboxes, agentId, inbox: h.inbox, line: { question: h.id, answer: reply } })
   return { result: { success: true, message: `${saidOf(reply)} for ${h.harness}, which goes on.` } }
+}
+
+export async function cancelHanded(
+  $: Pick<EngineInterface, 'process'>,
+  world: Pick<World, 'inboxes' | 'handed' | 'jobs'>,
+  call: { agentId: string; toolUseId: string },
+) {
+  const { agentId, toolUseId } = call
+  const head = world.handed.get(agentId)?.[0]
+  if (head === undefined || head.sent !== toolUseId) return
+  dropHanded(world, world.jobs.get(agentId), agentId, head.id)
+  await answered($, { inboxes: world.inboxes, agentId, inbox: head.inbox, line: { question: head.id, answer: CANCEL } })
 }

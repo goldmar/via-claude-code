@@ -2,10 +2,11 @@ import type { AgentSpawnInput, SessionMessage } from 'claude-code'
 import { expect, mock, type TestBody, test } from 'claude-code/testing'
 import { agy } from '../hooks/harness/adapters/agy'
 import { codex } from '../hooks/harness/adapters/codex'
+import { mcode } from '../hooks/harness/adapters/mcode'
 import { muse } from '../hooks/harness/adapters/muse'
 import { opencode } from '../hooks/harness/adapters/opencode'
 import { pi } from '../hooks/harness/adapters/pi'
-import { helpOf } from '../hooks/harness/prompt'
+import { helpOf } from '../hooks/harness/core/prompt'
 
 type On = Parameters<TestBody>[1]
 
@@ -107,6 +108,29 @@ test('each harness lists its models in its own order, model ids only', () => {
   expect(muse.catalogue.ids('muse-ember-1.1\nmuse-spark-1.3\n')).toEqual(['muse-ember-1.1', 'muse-spark-1.3'])
   expect(muse.catalogue.preferred?.pick('{"model":"muse-spark-1.3"}')).toBe('muse-spark-1.3')
   expect(muse.catalogue.preferred?.pick('not json')).toBeUndefined()
+  const providers = JSON.stringify({
+    minimaxModelSource: 'token_plan',
+    providers: [
+      { providerId: 'minimax_oauth', models: [{ modelId: 'MiniMax-M4' }] },
+      { providerId: 'minimax_api', models: [{ modelId: 'DeepSeek-Flash' }] },
+      { providerId: 'custom_provider:openai', enabled: true, models: [{ modelId: 'alpha' }, { modelId: 'beta' }] },
+      { providerId: 'custom_provider:off', enabled: false, models: [{ modelId: 'gamma' }] },
+    ],
+  })
+  expect(mcode.catalogue.ids(providers)).toEqual([
+    'minimax/MiniMax-M4',
+    'minimax/DeepSeek-Flash',
+    'custom_provider:openai/alpha',
+    'custom_provider:openai/beta',
+  ])
+  expect(mcode.catalogue.ids('not json')).toEqual([])
+  expect(mcode.catalogue.preferred?.pick('defaultModel: minimax/DeepSeek-Flash\nprovider:\n')).toBe('minimax/DeepSeek-Flash')
+  expect(mcode.catalogue.preferred?.pick('defaultModel: "minimax/MiniMax-M4"\n')).toBe('minimax/MiniMax-M4')
+  expect(mcode.catalogue.preferred?.pick("defaultModel: 'minimax/DeepSeek-Flash' # fast\n")).toBe('minimax/DeepSeek-Flash')
+  expect(mcode.catalogue.preferred?.pick('defaultModel: minimax/MiniMax-M4 # default\n')).toBe('minimax/MiniMax-M4')
+  expect(mcode.catalogue.preferred?.pick('provider:\n  defaultModel: minimax/MiniMax-M4\n')).toBeUndefined()
+  expect(mcode.catalogue.preferred?.pick('defaultModel: # unset\n')).toBeUndefined()
+  expect(mcode.catalogue.preferred?.pick('provider:\n')).toBeUndefined()
 })
 
 const SOL = JSON.stringify({ models: [{ slug: 'gpt-6.1-sol', visibility: 'list', priority: 1 }] })
@@ -146,15 +170,16 @@ test("a description names the harness's first model from its last listing, and t
   await $.session.start({ cwd: '/', surface: null, isInteractive: false })
   await stored
   expect(cwds).toEqual(['/home/u'])
-  expect(described[0]).toContain('`model: gpt-6-luna`')
+  expect(described[0]).toContain('`model: <id>` (gpt-6-luna)')
   expect(store.get('models.codex')).toEqual(['gpt-6.1-sol'])
 })
 
-test('before any listing a description names no model, and a failed listing keeps the last one', async ($, on) => {
+test('before any listing a description shows the model line without a model, and a failed listing keeps the last one', async ($, on) => {
   const store = new Map<string, unknown>()
   const { described } = codexOnPath(on, store, { exitCode: 1, stdout: SOL })
   await $.session.start({ cwd: '/', surface: null, isInteractive: false })
-  expect(described[0]).not.toContain('model:')
+  expect(described[0]).toContain('`model: <id>`')
+  expect(described[0]).not.toContain('gpt-')
   expect(store.has('models.codex')).toBe(false)
 })
 
@@ -165,15 +190,15 @@ test('help lists what the harness offers', () => {
   expect(helpOf(codex, [])).not.toContain('offers')
 })
 
-test('the task shows the model and thinking the prompt asks for', async ($, on) => {
+test('the task shows the model the prompt asks for', async ($, on) => {
   const shown: string[] = []
   on('agent.spawn', (_, e) => {
     shown.push(e.description)
     return { model: e.model ?? '', agentId: 'a1' }
   })
-  await $.agent.spawn({ ...SPAWN, prompt: 'model: openrouter/kimi\nthinking: high\n\ngo' })
+  await $.agent.spawn({ ...SPAWN, prompt: 'model: openrouter/kimi\n\ngo' })
   await $.agent.spawn({ ...SPAWN, prompt: 'go' })
-  expect(shown).toEqual(['d · openrouter/kimi · high', 'd'])
+  expect(shown).toEqual(['d · openrouter/kimi', 'd'])
 })
 
 test(
@@ -209,7 +234,7 @@ test(
     })
     await $.session.start({ cwd: '/', surface: null, isInteractive: false })
     await stored
-    expect(described[0]).toContain('`model: openrouter/kimi`')
+    expect(described[0]).toContain('`model: <id>` (openrouter/kimi)')
     expect(store.get('models.pi')).toEqual(['openrouter/deepseek/v4', 'openrouter/~anthropic/claude-fable-latest'])
   },
 )

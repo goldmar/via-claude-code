@@ -1,8 +1,6 @@
 import type { Adapter } from '../adapter'
 import { relayEvents } from '../core/relay-events'
-import { type AcpSpec, acpStart } from '../spec'
-
-const THINKING = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+import { type AcpSpec, acpForget, acpStart } from '../spec'
 
 const READ_TOOLS = new Set(['read', 'grep', 'find', 'ls'])
 const readsOnly = (tools: string) => tools.split(',').every((tool) => READ_TOOLS.has(tool.trim()))
@@ -11,6 +9,8 @@ export const PI: AcpSpec = {
   name: 'pi',
   command: ['pi-acp'],
   steer: 'steering',
+  login: 'pi auth login <provider>',
+  dialogs: 'pi-ui-',
   thinking: 'thought_level',
   modes: {
     readOnly: { policy: 'deny' },
@@ -25,7 +25,7 @@ export const PI: AcpSpec = {
 export const pi = {
   name: 'pi',
   bin: 'pi',
-  about: "pi CLI agent: any provider's model, own tools (edits files).",
+  about: "pi CLI agent: any provider's model, with its own tools (it edits files).",
   catalogue: {
     argv: ['pi', '--list-models'],
     preferred: {
@@ -50,25 +50,19 @@ export const pi = {
         .map(([provider, model]) => `${provider}/${model}`),
   },
   readOnly: 'enforced',
-  thinking: THINKING,
-  steer: true,
+  toolList: `passed to pi as its tool list: comma-separated, with no spaces. ${[...READ_TOOLS].join(',')} or fewer of them is read-only; any other, such as -bash,read, can edit, except in plan mode, and loads the project's .pi extensions.`,
+  thinking: 'offered',
   defaultModel: true,
   models: 'pi --list-models <search> finds patterns.',
-  relay: {
-    install: {
-      package: 'pi-acp',
-      folder: 'relay/pi-acp',
-      entry: 'node_modules/pi-acp/dist/index.js',
-    },
-  },
-  start: ({ choice, prompt, session, root, inbox, files, mode, installed }) => {
+  install: { package: 'pi-acp', folder: 'relay/pi-acp', entry: 'node_modules/pi-acp/dist/index.js' },
+  start: ({ choice, prompt, session, root, steering, files, mode, installed, peer }) => {
     if (installed === undefined) throw new Error('pi-acp is not installed')
     return acpStart(PI, {
       root,
       prompt,
       readOnly: choice.tools ? readsOnly(choice.tools) : false,
       mode,
-      inbox,
+      steering,
       files,
       session,
       model: choice.model,
@@ -76,9 +70,9 @@ export const pi = {
       command: ['node', installed],
       env: {
         PI_SKIP_VERSION_CHECK: '1',
+        ...(choice.tools || peer ? { PI_ACP_PI_COMMAND: `${root}/relay/pi-tools.sh` } : {}),
         ...(choice.tools
           ? {
-              PI_ACP_PI_COMMAND: `${root}/relay/pi-tools.sh`,
               VIA_PI_TOOLS: choice.tools,
               ...(readsOnly(choice.tools) ? { VIA_PI_NA: '1' } : {}),
             }
@@ -86,8 +80,12 @@ export const pi = {
       },
     })
   },
-  sessionOf: (agentId) => `pi-${agentId}`,
   reopen: { argv: (session) => ['pi', '--session', session], midRun: false },
+  forget: {
+    request: ({ root, session, installed }) => {
+      if (installed === undefined) throw new Error('pi-acp is not installed')
+      return acpForget(PI, { root, session, command: ['node', installed] })
+    },
+  },
   events: () => relayEvents('pi'),
-  model: () => undefined,
 } as const satisfies Adapter

@@ -1,6 +1,7 @@
 import type { EngineInterface } from 'claude-code'
-import { type Asked, LET_CLAUDE, type Plan, type Read, readAnswers, type Shown, shownOf } from './core/questions'
-import type { Asking, Pending } from './steer'
+import { type Read, readAnswers } from './core/answers'
+import { type Asked, LET_CLAUDE, type Plan, type Shown, shownOf } from './core/questions'
+import type { Asking, Pending } from './state'
 
 export type Reply = { action: 'accept'; content: Record<string, unknown> } | { action: 'decline' } | { action: 'cancel' }
 export const CANCEL: Reply = { action: 'cancel' }
@@ -22,7 +23,7 @@ export function replyOf(result: unknown): Reply {
   return reply.action === 'decline' ? { action: 'decline' } : CANCEL
 }
 
-const SAID: Record<Reply['action'], string> = { accept: 'Answered', decline: 'Declined', cancel: 'Not answered' }
+export const SAID: Record<Reply['action'], string> = { accept: 'Answered', decline: 'Declined', cancel: 'Not answered' }
 export const saidOf = (reply: Reply) =>
   reply.action === 'accept' && Object.keys(reply.content).length > 0
     ? `${SAID.accept}: ${JSON.stringify(reply.content)}`

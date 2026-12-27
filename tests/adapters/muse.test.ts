@@ -1,6 +1,8 @@
+import type { AgentInfo } from 'claude-code'
 import { expect, mock, type TestBody, test } from 'claude-code/testing'
 import type { AgentRecord } from '../../hooks/agents/record'
-import { agentInfo, agentStore, DATA, idle, pluginData, ROOT, runTurn, STEP } from '../helpers'
+import { child } from '../child'
+import { agentInfo, agentStore, idle, pluginData, ROOT, runTurn, STEP } from '../helpers'
 
 type TestOn = Parameters<TestBody>[1]
 type Spawn = { argv: string[]; input: string | undefined; env?: Record<string, string> }
@@ -17,17 +19,18 @@ const CAPTURED = [
   { relay: 'done', stopReason: 'end_turn' },
 ]
 const lines = (events: unknown[]) => `${events.map((e) => JSON.stringify(e)).join('\n')}\n`
-const AGENT = agentInfo({ id: 'a1', description: 'x', type: 'via:muse' })
 
 function arrange(
   on: TestOn,
   spawns: Spawn[],
-  out: { stdout?: string; code?: number; record?: Partial<AgentRecord> } = { stdout: lines(CAPTURED) },
+  out: { stdout?: string; code?: number; record?: Partial<AgentRecord>; effort?: AgentInfo['effort'] } = { stdout: lines(CAPTURED) },
 ) {
   mock.clock(on)
   mock.env(on, { HOME: '/home/u' })
   pluginData(on)
-  on('agent.list', () => ({ value: [AGENT] }))
+  on('agent.list', () => ({
+    value: [agentInfo({ id: 'a1', description: 'x', type: 'via:muse', ...(out.effort === undefined ? {} : { effort: out.effort }) })],
+  }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e, next) => next(e))
   on('session.messages', () => ({ value: [] }))
@@ -36,7 +39,7 @@ function arrange(
   }))
   on('fs.write', () => ({ value: undefined }))
   const records = agentStore(on, { a1: { harness: 'muse', mode: 'default', ...out.record } })
-  on('process.spawn', async function* (_, e) {
+  child(on, async function* (_, e) {
     spawns.push({ argv: [...e.argv], input: e.input, env: e.env })
     if (out.stdout) yield { stream: 'stdout' as const, text: out.stdout }
     return { value: { code: out.code ?? 0, signal: null } }
@@ -62,7 +65,6 @@ test('a muse agent runs `muse acp` behind the relay in promptUnmatched mode, ask
     RELAY_AGENT_MODE: 'promptUnmatched',
     RELAY_POLICY: 'ask',
     RELAY_STEER: 'prompt',
-    RELAY_INBOX: `${DATA}/inbox/muse-a1.jsonl`,
   })
   expect(result.answer).toBe('Fixed. Done.\n\n— answered by muse, muse-ember-1.1')
 })
@@ -82,7 +84,16 @@ test('a thinking line is refused: muse offers no thinking option over ACP', asyn
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'thinking: high\ngo' })
   const { result } = await runTurn($)
   expect(spawns).toHaveLength(0)
-  expect(result.answer).toContain('muse takes no thinking level.')
+  expect(result.answer).toContain("thinking: is gone: set the Agent tool's effort parameter instead (low, medium, high, xhigh, max).")
+})
+
+test('an AgentInfo effort is refused by muse, which takes no thinking level, and nothing runs', async ($, on) => {
+  const spawns: Spawn[] = []
+  arrange(on, spawns, { stdout: lines(CAPTURED), effort: 'high' })
+  await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
+  const { result } = await runTurn($)
+  expect(spawns).toHaveLength(0)
+  expect(result.answer).toContain("muse takes no thinking level: leave the Agent tool's effort out.")
 })
 
 test('a config line is refused: muse takes no config options', async ($, on) => {

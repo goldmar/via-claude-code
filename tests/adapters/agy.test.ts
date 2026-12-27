@@ -1,6 +1,8 @@
+import type { AgentInfo } from 'claude-code'
 import { expect, mock, type TestBody, test } from 'claude-code/testing'
 import type { AgentRecord } from '../../hooks/agents/record'
-import { agentInfo, agentStore, DATA, diffContent, idle, pluginData, ROOT, runTurn, STEP } from '../helpers'
+import { child } from '../child'
+import { agentInfo, agentStore, diffContent, idle, pluginData, ROOT, runTurn, STEP } from '../helpers'
 
 type TestOn = Parameters<TestBody>[1]
 type Spawn = { argv: string[]; input: string | undefined; env?: Record<string, string> }
@@ -140,17 +142,20 @@ const FAILED = [
   { relay: 'done', stopReason: 'end_turn' },
 ]
 const lines = (events: unknown[]) => `${events.map((e) => JSON.stringify(e)).join('\n')}\n`
-const AGENT = agentInfo({ id: 'a1', description: 'x', type: 'via:agy' })
 
 function arrange(
   on: TestOn,
   spawns: Spawn[],
-  out: { stdout?: string; stderr?: string; code?: number; record?: Partial<AgentRecord> } = { stdout: lines(CAPTURED) },
+  out: { stdout?: string; stderr?: string; code?: number; record?: Partial<AgentRecord>; effort?: AgentInfo['effort'] } = {
+    stdout: lines(CAPTURED),
+  },
 ) {
   mock.clock(on)
   mock.env(on, { HOME: '/home/u' })
   pluginData(on)
-  on('agent.list', () => ({ value: [AGENT] }))
+  on('agent.list', () => ({
+    value: [agentInfo({ id: 'a1', description: 'x', type: 'via:agy', ...(out.effort === undefined ? {} : { effort: out.effort }) })],
+  }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e, next) => next(e))
   on('session.messages', () => ({ value: [] }))
@@ -159,7 +164,7 @@ function arrange(
   }))
   on('fs.write', () => ({ value: undefined }))
   const records = agentStore(on, { a1: { harness: 'agy', mode: 'default', ...out.record } })
-  on('process.spawn', async function* (_, e) {
+  child(on, async function* (_, e) {
     spawns.push({ argv: [...e.argv], input: e.input, env: e.env })
     if (out.stdout) yield { stream: 'stdout' as const, text: out.stdout }
     if (out.stderr) yield { stream: 'stderr' as const, text: out.stderr }
@@ -204,10 +209,10 @@ test('a command that exits nonzero ends as failed, with its output and exit code
   expect(result.answer).toBe('DONE\n\n— answered by agy, gemini-3.8-flash')
 })
 
-test("model and thinking lines become the relay's model and agy's thought_level, which the relay checks", async ($, on) => {
+test("a model line and an AgentInfo effort become the relay's model and agy's thought_level, which the relay checks", async ($, on) => {
   const spawns: Spawn[] = []
-  arrange(on, spawns)
-  await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'model: gemini-3.8-flash\nthinking: max\ngo' })
+  arrange(on, spawns, { stdout: lines(CAPTURED), effort: 'max' })
+  await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'model: gemini-3.8-flash\ngo' })
   await runTurn($)
   expect(spawns[0]?.env?.RELAY_MODEL).toBe('gemini-3.8-flash')
   expect(JSON.parse(spawns[0]?.env?.RELAY_CONFIG ?? '{}')).toEqual({ thought_level: 'max' })
@@ -219,8 +224,8 @@ test("agy's own questions reach the person, and a message to it running steers i
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'go' })
   await runTurn($)
   expect(spawns[0]?.env?.RELAY_POLICY).toBe('ask')
-  expect(spawns[0]?.env?.RELAY_INBOX).toBe(`${DATA}/inbox/agy-a1.jsonl`)
   expect(spawns[0]?.env?.RELAY_STEER).toBe('prompt')
+  expect(spawns[0]?.env?.RELAY_LOGIN).toBe('agy acp --login')
 })
 
 test("bypass mode approves what agy asks, and runs its commands outside agy's sandbox, as Codex has full access there", async ($, on) => {
@@ -288,11 +293,11 @@ test('a tools line is refused: agy has no read-only mode', async ($, on) => {
   expect(result.answer).toContain('agy cannot enforce read-only tools, so a tools line is refused.')
 })
 
-test('plan mode refuses agy, which has no read-only mode via can enforce', async ($, on) => {
+test('plan mode runs agy in its own plan mode, denying what it asks', async ($, on) => {
   const spawns: Spawn[] = []
   arrange(on, spawns, { stdout: lines(CAPTURED), record: { mode: 'plan' } })
   await $.turn.start({ turnId: 't1', agentId: 'a1', text: 'look around' })
-  const { result } = await runTurn($)
-  expect(spawns).toHaveLength(0)
-  expect(result.answer).toContain('agy cannot run in plan mode')
+  await runTurn($)
+  expect(spawns).toHaveLength(1)
+  expect(spawns[0]?.env).toMatchObject({ RELAY_AGENT_MODE: 'plan', RELAY_POLICY: 'deny' })
 })

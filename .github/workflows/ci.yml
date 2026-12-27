@@ -19,16 +19,14 @@ permissions:
   contents: read
 
 jobs:
+  # The plugin checks and the code checks run as separate jobs, side by side: each takes about a minute.
   plugin:
     strategy:
       fail-fast: false
       matrix:
-        # macOS runners are often unavailable (jobs cancelled at the timeout with no runner), so pushes and pull
-        # requests run on Linux, and macOS runs on the weekly and manual runs.
-        os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-latest","macos-latest"]' || '["ubuntu-latest"]') }}
         # The oldest Node the README promises (type stripping on by default), and the current one.
         node: ['22.18', '26']
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -38,24 +36,6 @@ jobs:
         run: npm install -g @anthropic-ai/claude-code@latest && claude --version
       - name: Validate
         run: claude plugin validate --strict . < /dev/null
-      # relay/relay.mjs is the committed bundle the plugin runs, so a change to its source or to the
-      # bundled SDK must come with a rebuilt bundle.
-      # Biome formats and lints, and keeps each context's core (hooks/*/core) from importing client code or Claude Code's types.
-      - name: Lint, and the relay bundle matches its source
-        run: |
-          npx -y pnpm@12.15.0 install --frozen-lockfile
-          npx -y pnpm@12.15.0 lint
-          # Hooks may import only their own files: their copies of the harnesses' types must match the published ones.
-          npx -y pnpm@12.15.0 check:types
-          # The relay, the MCP server and their tests need only Node's types, not the engine's. -p, not -b: build
-          # mode leaves .tsbuildinfo files, which the last step refuses.
-          npx -y pnpm@12.15.0 exec tsc -p relay
-          npx -y pnpm@12.15.0 exec tsc -p mcp
-          npx -y pnpm@12.15.0 build:relay
-          git diff --exit-code relay/relay.mjs
-          npx -y pnpm@12.15.0 test:relay
-          npx -y pnpm@12.15.0 test:mcp
-          rm -rf node_modules
       - name: Test
         run: claude plugin test . < /dev/null
       - name: The checks left nothing behind
@@ -67,10 +47,68 @@ jobs:
             exit 1
           fi
 
-  # The real codex-acp and opencode behind the real relay, the model a local fake: no tokens, no network, no
+  code:
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22.18', '26']
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+      # relay/relay.mjs and relay/peer.mjs are the committed bundles the plugin runs, so a change to its source or to the
+      # bundled SDK must come with a rebuilt bundle.
+      # Biome formats and lints, and keeps each context's core (hooks/*/core) from importing client code or Claude Code's types.
+      - name: Lint, and the relay bundle matches its source
+        run: |
+          npx -y pnpm@12.29.0 install --frozen-lockfile
+          npx -y pnpm@12.29.0 lint
+          # Hooks may import only their own files: their copies of the harnesses' types must match the published ones.
+          npx -y pnpm@12.29.0 check:types
+          # The relay, the MCP server and their tests need only Node's types, not the engine's. -p, not -b: build
+          # mode leaves .tsbuildinfo files, which the last step refuses.
+          npx -y pnpm@12.29.0 exec tsc -p relay
+          npx -y pnpm@12.29.0 exec tsc -p mcp
+          npx -y pnpm@12.29.0 build:relay
+          git diff --exit-code relay/relay.mjs relay/peer.mjs relay/THIRD_PARTY_LICENSES
+          npx -y pnpm@12.29.0 test:relay
+          npx -y pnpm@12.29.0 test:mcp
+          rm -rf node_modules
+      - name: The checks left nothing behind
+        run: |
+          residue=$(git status --porcelain --ignored --untracked-files=all)
+          if [ -n "$residue" ]; then
+            echo "::error::checking the code left files in the working tree"
+            echo "$residue"
+            exit 1
+          fi
+
+  # Only what differs by OS runs off Linux: relay/src/platform.mts and the tests in relay/test/platform/.
+  # macOS runners are often unavailable (jobs cancelled at the timeout with no runner), so macOS runs on the
+  # weekly and manual runs.
+  platform:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["windows-latest","macos-latest"]' || '["windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22.18'
+      - name: Platform tests
+        run: |
+          npx -y pnpm@12.29.0 install --frozen-lockfile
+          npx -y pnpm@12.29.0 test:platform
+
+  # The real codex-acp, opencode and omp behind the real relay, the model a local fake: no tokens, no network, no
   # login (relay/test/real-*.test.mts). Elsewhere those tests skip, as the harnesses aren't installed. Every
   # version is one Dependabot bumps: codex-acp from relay/codex-acp, installed as via installs it; Codex from
-  # ci/codex; OpenCode from ci/opencode/Dockerfile; testy, ACP's reference agent, from ci/testy/Cargo.lock.
+  # ci/codex; OpenCode from ci/opencode/Dockerfile; omp and its Bun from ci/omp; testy, ACP's reference agent, from ci/testy/Cargo.lock.
   harnesses:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -79,7 +117,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '26'
-      - name: Install codex-acp, Codex and OpenCode
+      - name: Install codex-acp, Codex, OpenCode and oh-my-pi
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -96,6 +134,11 @@ jobs:
           gh release download "v$version" -R anomalyco/opencode -p opencode-linux-x64.tar.gz -D "$RUNNER_TEMP/opencode"
           tar -xzf "$RUNNER_TEMP/opencode/opencode-linux-x64.tar.gz" -C "$RUNNER_TEMP/opencode"
           echo "$RUNNER_TEMP/opencode" >> "$GITHUB_PATH"
+          # omp runs on Bun, whose npm package is a stub until its own install script has run.
+          mkdir -p "$RUNNER_TEMP/omp"
+          cp ci/omp/package.json ci/omp/package-lock.json "$RUNNER_TEMP/omp/"
+          (cd "$RUNNER_TEMP/omp" && npm ci --ignore-scripts --no-audit --no-fund && node node_modules/bun/install.js)
+          echo "$RUNNER_TEMP/omp/node_modules/.bin" >> "$GITHUB_PATH"
       # testy (relay/test/testy.test.mts): a few minutes cold, seconds from the cache, keyed on its lockfile.
       - uses: Swatinem/rust-cache@v2
         with:
@@ -107,7 +150,7 @@ jobs:
       - name: Relay tests, none skipped
         run: |
           set -o pipefail
-          codex --version && opencode --version
-          npx -y pnpm@12.15.0 install --frozen-lockfile
-          npx -y pnpm@12.15.0 test:relay | tee "$RUNNER_TEMP/relay.log"
+          codex --version && opencode --version && omp --version
+          npx -y pnpm@12.29.0 install --frozen-lockfile
+          npx -y pnpm@12.29.0 test:relay | tee "$RUNNER_TEMP/relay.log"
           grep -q '^ℹ skipped 0$' "$RUNNER_TEMP/relay.log" || { echo "::error::a harness or testy test skipped: one of them is missing"; exit 1; }
